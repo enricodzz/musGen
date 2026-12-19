@@ -1,0 +1,17 @@
+{
+  "name": "tsd_v1",
+  "description": "TSD, ~21 ms time grid at MAESTRO's fixed 120 BPM, sustain baked into note durations, no tempo/meter tokens (MAESTRO only has placeholders)",
+  "tokenizer": "TSD",
+  "sustain": "bake",
+  "miditok": {
+    "pitch_range": [21, 109],
+    "beat_res": {"0_4": 24, "4_12": 4},
+    "num_velocities": 32,
+    "use_velocities": true,
+    "use_tempos": false,
+    "use_time_signatures": false,
+    "use_sustain_pedals": false,
+    "use_pitchdrum_tokens": false,
+    "special_tokens": ["PAD", "BOS", "EOS", "MASK"]
+  }
+}

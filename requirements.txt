@@ -1,0 +1,5 @@
+# Same pins as pyproject.toml; used by the Colab notebooks (numpy/pandas come preinstalled there).
+miditok==3.1.1
+tokenizers>=0.20,<1.0
+symusic>=0.5,<0.7
+tqdm

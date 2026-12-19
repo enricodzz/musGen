@@ -1,0 +1,22 @@
+# MAESTRO data: never commit (101 GB archive; license CC BY-NC-SA 4.0).
+# Leading slash = only at the repo root (src/musgen/data/ is source code!)
+*.zip
+/data/
+*.wav
+*.mid
+*.midi
+
+# Generated artifacts (reports, token caches, checkpoints)
+/artifacts/
+/checkpoints/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Notebooks / editors
+.ipynb_checkpoints/
+.vscode/
