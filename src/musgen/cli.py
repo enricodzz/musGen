@@ -5,6 +5,8 @@
     python -m musgen.cli audit     --data data/maestro-v3.0.0 --out artifacts/audit
     python -m musgen.cli roundtrip --data data/maestro-v3.0.0 --config configs/tokenizer/tsd_v1.json --split validation
     python -m musgen.cli cache     --data data/maestro-v3.0.0 --config configs/tokenizer/tsd_v1.json --out artifacts/cache
+    python -m musgen.cli train     --config configs/train/smoke.json --cache artifacts/cache/tsd_v1
+    python -m musgen.cli generate  --checkpoint artifacts/runs/smoke/best.pt --out sample.mid --composer chopin
 """
 
 from __future__ import annotations
@@ -44,8 +46,43 @@ def main(argv=None) -> int:
             a.add_argument("--limit", type=int, default=None)
         a.add_argument("--out", default=f"artifacts/{name}")
 
+    a = sub.add_parser("train", help="train or resume a model (run folder = <runs>/<config name>)")
+    a.add_argument("--config", required=True)
+    a.add_argument("--cache", required=True, help="token cache folder, e.g. artifacts/cache/tsd_v1")
+    a.add_argument("--runs", default="artifacts/runs")
+    a.add_argument("--max-minutes", type=float, default=None)
+    a.add_argument("--device", default=None)
+
+    a = sub.add_parser("generate", help="generate a MIDI file from a checkpoint")
+    a.add_argument("--checkpoint", required=True)
+    a.add_argument("--out", required=True)
+    a.add_argument("--composer")
+    a.add_argument("--density", help="0-4 or a level name, e.g. 'hoch'")
+    a.add_argument("--dynamics", help="0-4 or a level name, e.g. 'niedrig'")
+    a.add_argument("--seconds", type=float, default=30.0)
+    a.add_argument("--temperature", type=float, default=1.0)
+    a.add_argument("--top-p", type=float, default=0.95)
+    a.add_argument("--cfg", type=float, default=1.0, help="classifier-free guidance scale (1 = off)")
+    a.add_argument("--seed", type=int, default=None)
+
     args = p.parse_args(argv)
 
+    if args.cmd == "train":
+        from .training.train import load_run_config, train
+        cfg = load_run_config(args.config)
+        status = train(cfg, args.cache, Path(args.runs) / cfg["name"], max_minutes=args.max_minutes, device=args.device)
+        print(json.dumps(status, indent=2))
+        return 0
+    if args.cmd == "generate":
+        from .inference import Generator
+        gen = Generator.load(args.checkpoint)
+        level = lambda v: int(v) if v is not None and v.isdigit() else v  # noqa: E731
+        condition = {"composer": args.composer, "density": level(args.density), "dynamics": level(args.dynamics)}
+        tokens, score = gen.piece(condition, seconds=args.seconds, temperature=args.temperature,
+                                  top_p=args.top_p, cfg_scale=args.cfg, seed=args.seed)
+        score.dump_midi(args.out)
+        print(json.dumps({"out": args.out, "tokens": len(tokens), **gen.measure(tokens)}, indent=2))
+        return 0
     if args.cmd == "extract":
         from .data.maestro import extract_midi
         print(extract_midi(args.zip, args.out))

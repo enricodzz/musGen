@@ -8,8 +8,8 @@ später Fließtext.
 |---|---|---|
 | 1 | Datensatz verstehen: Download, Prüfung, Audit, Komponisten-Klassen | fertig |
 | 2 | Tokenisierung prüfen: Pedal, Round-Trip, Token-Cache | fertig |
-| 3 | Baseline-Training mit Condition-Dropout | als Nächstes |
-| 4 | Conditioning: Komponist, Dichte, Dynamik pro Fenster, CFG | offen |
+| 3 | Training: Baseline (alle Conditions `ANY`) und bedingtes Modell | Code fertig, Training in Colab |
+| 4 | Conditioning auswerten: Treffgenauigkeit, CFG, Hörvergleich | Code fertig (Notebook 03) |
 | 5 | Experimente: BPE, Pedal-Tokens, Kontextlänge, Modellgröße, Tempo, mehr Daten | offen |
 | 6 | Fließtext → Condition-Schema | offen |
 
@@ -28,11 +28,51 @@ Alle 1.276 MIDI-Dateien wurden lokal gemessen.
 | Round-Trip mit `tsd_v1` auf dem Validation-Split: 100 % der Noten zurück, Onset-Fehler im Mittel 5 ms und höchstens 10,5 ms, 0,3 % der Dauern auf 6 s gekürzt | Der Tokenizer ist praktisch verlustfrei. |
 | Token-Cache: Train 21,1 Mio., Validation 2,4 Mio., Test 2,8 Mio. Tokens, rund 34–38 Tokens/s | 1024 Tokens entsprechen etwa 28 s Musik. Der Train-Split passt mit 42 MB komplett in den RAM. |
 
+## Training und Generieren (Phase 3–4)
+
+| Notebook | Inhalt | Laufzeit |
+|---|---|---|
+| `02_training.ipynb` | Training starten oder fortsetzen, Lernkurven, erste Hörproben | T4-GPU |
+| `03_generieren.ipynb` | Stücke mit Vorgaben erzeugen, Komponisten-Vergleich, Test der Treffgenauigkeit | GPU oder CPU |
+
+**Configs** in `configs/train/`:
+
+- `smoke`: Mini-Modell (0,5 Mio. Parameter), Funktionstest.
+- `baseline_v1`: 19,5 Mio. Parameter, 6 Layer, d=512, Kontext 1024 Tokens (≈ 28 s Musik), 150 Mio. Tokens (≈ 7 Epochen). Alle Conditions stehen auf `ANY`.
+- `cond_v1`: dasselbe Modell mit Conditions, 300 Mio. Tokens.
+
+**Modell:** Llama-artiger Decoder (RoPE, RMSNorm, SwiGLU, gebundene Embeddings) in reinem PyTorch.
+Das Paket `transformers` wird bewusst nicht verwendet, weil es mit dem `tokenizers`-Pin kollidieren würde.
+
+**Sequenz:** `COMPOSER_x DENSITY_x DYNAMICS_x [BOS] TimeShift Pitch Velocity Duration …`
+
+- **Komponist:** 12 Klassen plus `OTHER`.
+- **Dichte und Dynamik:** je 5 Quantil-Stufen (Noten/s bzw. mittlere Velocity). Gemessen wird am jeweiligen Trainingsfenster, nachdem es augmentiert wurde, damit Label und Musik immer zusammenpassen.
+- **Jedes Merkmal kann `ANY` sein:** Das Condition-Dict `{"composer": "Chopin", "density": "hoch", "dynamics": None}` ist die Schnittstelle, an die später auch ein Text-Parser andockt.
+
+**Training:**
+
+- **Optimierung:** AdamW mit Warmup und Cosine-Schedule, fp16 auf der T4 bzw. bf16 ab Ampere, Gradient Clipping.
+- **Augmentation auf Token-Ebene:** Transposition ±3 Halbtöne, Velocity ±2 Stufen, Tempo ±5 %.
+- **Condition-Dropout bei `cond_v1`:** 10 % der Fenster sind komplett `ANY` (für CFG), sonst wird jedes Merkmal mit 15 % Wahrscheinlichkeit zu `ANY`.
+- **Checkpoints:** `best.pt` bei jeder Verbesserung, `last.pt` alle 10 Minuten und am Ende. Beide werden atomar geschrieben, ein erneuter Start setzt fort.
+
+**Generieren:**
+
+- **KV-Cache** beschleunigt das Sampling.
+- **Gleitendes Fenster:** Der Condition-Präfix bleibt immer im Kontext.
+- **TSD-Grammatik:** Es entstehen nur gültige Token-Folgen.
+- **Classifier-Free Guidance** (`cfg_scale`) verstärkt die Vorgaben.
+- **Stopp:** Die Generierung endet nach der gewünschten Zahl von Sekunden.
+
 ## Struktur
 
 ```
 configs/tokenizer/tsd_v1.json            Tokenizer-Einstellungen (ein Experiment = eine Datei)
+configs/train/*.json                     Trainings-Configs (smoke, baseline_v1, cond_v1)
 notebooks/01_daten_und_tokenizer.ipynb   Colab: Phase 1–2 komplett
+notebooks/02_training.ipynb              Colab: Training (GPU)
+notebooks/03_generieren.ipynb            Colab: Generieren mit Vorgaben
 src/musgen/
   data/maestro.py        Download + SHA256, MIDI-Extraktion (auch aus dem 101-GB-Archiv), Metadaten, Komponisten-Klassen
   data/midi.py           Laden mit symusic, Pedal einrechnen, Notenarrays in Sekunden, Ausschnitte
@@ -40,16 +80,23 @@ src/musgen/
   tokenization/tokenizer.py   Config → MidiTok-Tokenizer, encode/decode
   tokenization/roundtrip.py   MIDI → Tokens → MIDI mit Fehlermaßen
   tokenization/cache.py       Token-Cache pro Split (uint16-Tokens, Offsets, Noten, Metadaten)
+  model/gpt.py           Decoder (RoPE, RMSNorm, SwiGLU) mit KV-Cache
+  model/generate.py      Sampling: Grammatik-Maske, gleitendes Fenster, CFG
+  training/conditions.py Condition-Schnittstelle: Dict ↔ Präfix-Tokens, Stufen-Grenzen
+  training/data.py       Trainingsfenster, Augmentation per Lookup-Tabelle, Condition-Labels
+  training/train.py      Trainingsschleife mit Evaluation und Checkpoints
+  inference.py           Checkpoint laden, Stück erzeugen, Ergebnis nachmessen
+  plots.py               Lernkurven
   audio.py               MIDI → WAV mit FluidSynth (zum Anhören in Colab)
   cli.py                 Kommandozeile für lokale Läufe
-tests/                   pytest (Pedal-Logik, Tokenizer, Round-Trip, ZIP-Sicherheit)
+tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen)
 ```
 
 ## Lokal
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pip install -e ".[train,dev]"   # torch nur für Training/Tests nötig
 .venv\Scripts\python -m pytest
 
 # MIDI + CSV aus dem lokalen 101-GB-Archiv ziehen (nur ~85 MB, WAVs werden übersprungen)
@@ -64,12 +111,26 @@ python -m venv .venv
 
 Die Ergebnisse landen in `artifacts/`. Das Audit dauert etwa 40 s, der Cache etwa 7 min.
 
+```powershell
+# Funktionstest des Trainings auf der CPU (~6 min) und ein Stück daraus
+.venv\Scripts\python -m musgen.cli train    --config configs/train/smoke.json --cache artifacts/cache/tsd_v1
+.venv\Scripts\python -m musgen.cli generate --checkpoint artifacts/runs/smoke/best.pt --out test.mid --composer chopin --density mittel --seconds 20
+```
+
+Echtes Training gehört auf die GPU in Colab: Lokal schafft die CPU nur rund 2.000 Tokens/s.
+
 ## Colab
 
-**Notebook öffnen:**
-[![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/01_daten_und_tokenizer.ipynb)
+**Notebooks öffnen:**
 
-Für Phase 1–2 reicht die CPU-Laufzeit, so bleibt das GPU-Kontingent fürs Training.
+| | |
+|---|---|
+| 01 · Daten und Tokenizer (CPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/01_daten_und_tokenizer.ipynb) |
+| 02 · Training (T4-GPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/02_training.ipynb) |
+| 03 · Generieren (GPU oder CPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/03_generieren.ipynb) |
+
+Für Notebook 01 reicht die CPU-Laufzeit, so bleibt das GPU-Kontingent fürs Training.
+Notebook 02 speichert Checkpoints in `MyDrive/musGen/runs/<name>/` und setzt nach einem Abbruch dort fort.
 Die Setup-Zelle klont das öffentliche Repo, ein Token ist nicht nötig.
 
 Falls das Repo später privat wird, braucht Colab einen GitHub-Token mit Lesezugriff:

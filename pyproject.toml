@@ -20,6 +20,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# torch comes preinstalled in Colab; locally: pip install -e ".[train,dev]"
+train = ["torch>=2.2", "matplotlib"]
 dev = ["pytest"]
 
 [tool.setuptools.packages.find]

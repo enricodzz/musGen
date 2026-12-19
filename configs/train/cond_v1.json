@@ -1,0 +1,13 @@
+{
+  "name": "cond_v1",
+  "description": "Conditional model: composer, density and dynamics as prefix tokens; 10 % of windows fully unconditional (for CFG), otherwise each attribute dropped with 15 %",
+  "cache": "tsd_v1",
+  "model": {"context": 1024, "n_layer": 6, "n_head": 8, "d_model": 512, "ffn_hidden": 1408, "dropout": 0.1},
+  "conditions": {"bins": 5, "top_k_composers": 12, "dropout": {"all": 0.1, "each": 0.15}},
+  "augment": {"transpose": 3, "velocity_shift": 2, "stretch": [0.95, 0.975, 1.0, 1.025, 1.05]},
+  "train": {
+    "micro_batch": 16, "grad_accum": 2, "total_tokens": 300000000,
+    "lr": 0.0006, "min_lr_ratio": 0.1, "warmup_steps": 200, "weight_decay": 0.1, "betas": [0.9, 0.95], "grad_clip": 1.0,
+    "eval_every": 250, "eval_windows": 256, "log_every": 50, "save_every_min": 10, "seed": 0, "compile": false
+  }
+}
