@@ -66,19 +66,18 @@ Die Ergebnisse landen in `artifacts/`. Das Audit dauert etwa 40 s, der Cache etw
 
 ## Colab
 
-**Notebook öffnen:** In Colab *Datei → Notebook öffnen → GitHub* wählen, *Private Repos einbeziehen* anhaken
-und `enricodzz/musGen` auswählen. Alternativ direkt diesen Link nutzen:
-<https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/01_daten_und_tokenizer.ipynb>.
+**Notebook öffnen:**
+[![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/01_daten_und_tokenizer.ipynb)
+
 Für Phase 1–2 reicht die CPU-Laufzeit, so bleibt das GPU-Kontingent fürs Training.
+Die Setup-Zelle klont das öffentliche Repo, ein Token ist nicht nötig.
 
-**Code klonen:** Das Repo ist privat, deshalb braucht die Setup-Zelle einmalig einen Token.
+Falls das Repo später privat wird, braucht Colab einen GitHub-Token mit Lesezugriff:
+Lege auf GitHub einen *fine-grained token* an, nur für `musGen` und mit *Contents: Read-only*.
+Speichere ihn dann in Colab unter 🔑 *Secrets* als `GITHUB_TOKEN` und aktiviere *Notebook access*.
+Die Setup-Zelle verwendet ihn automatisch und gibt ihn nie aus.
 
-1. Auf GitHub unter *Settings → Developer settings → Personal access tokens → Fine-grained tokens* einen Token erzeugen.
-   Dort *Only select repositories → musGen* und *Contents: Read-only* wählen.
-2. In Colab unter 🔑 *Secrets* ein Secret `GITHUB_TOKEN` anlegen und *Notebook access* aktivieren.
-
-Der Token wird nie ausgegeben, auch nicht in Fehlermeldungen. Ist das Repo öffentlich, ist kein Token nötig.
-Ohne GitHub: `REPO_URL = ""` setzen und den Projektordner nach `MyDrive/musGen/code` kopieren, aber **ohne** `data/`, `.venv/`, `artifacts/` und das ZIP-Archiv.
+Ohne GitHub geht es auch so: `REPO_URL = ""` setzen und den Projektordner nach `MyDrive/musGen/code` kopieren, aber **ohne** `data/`, `.venv/`, `artifacts/` und das ZIP-Archiv.
 
 Die Ergebnisse liegen danach in `MyDrive/musGen/artifacts/` (`audit/`, `roundtrip/`, `cache/tsd_v1/`, `composer_classes.json`).
 
