@@ -64,6 +64,7 @@ Das Paket `transformers` wird bewusst nicht verwendet, weil es mit dem `tokenize
 - **TSD-Grammatik:** Es entstehen nur gültige Token-Folgen.
 - **Classifier-Free Guidance** (`cfg_scale`) verstärkt die Vorgaben.
 - **Stopp:** Die Generierung endet nach der gewünschten Zahl von Sekunden.
+- **Gut abgedeckte Vorgaben klingen am besten:** Komponisten mit viel Trainingsmaterial und häufige Kombinationen, also leise mit wenigen Noten pro Sekunde, laut mit vielen. Je dichter die Musik, desto kürzer sollte das Stück sein: Bei Dichte „sehr niedrig“ reicht der Kontext für etwa 49 s, bei „sehr hoch“ nur für etwa 14 s. Danach vergisst das Modell immer wieder die ältere Hälfte. Beispiele stehen in Notebook 03.
 
 ## Struktur
 
