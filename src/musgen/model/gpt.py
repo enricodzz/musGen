@@ -136,8 +136,7 @@ class GPT(nn.Module):
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def forward(self, idx, cache=None, use_cache: bool = False):
-        """Logits for every position. ``cache``: list of per-layer (k, v) from a previous call."""
+    def _trunk(self, idx, cache=None, use_cache: bool = False):
         B, T = idx.shape
         start = 0 if cache is None else cache[0][0].shape[2]
         if start + T > self.cfg.context:
@@ -149,8 +148,16 @@ class GPT(nn.Module):
             x, kv = block(x, cos, sin, None if cache is None else cache[i])
             if use_cache:
                 new_cache.append(kv)
-        logits = self.head(self.norm(x))
-        return logits, (new_cache if use_cache else None)
+        return self.norm(x), (new_cache if use_cache else None)
+
+    def forward(self, idx, cache=None, use_cache: bool = False):
+        """Logits for every position. ``cache``: list of per-layer (k, v) from a previous call."""
+        h, new_cache = self._trunk(idx, cache, use_cache)
+        return self.head(h), new_cache
+
+    def hidden(self, idx):
+        """Final normalized hidden states (B, T, d_model), e.g. as features for a probe."""
+        return self._trunk(idx)[0]
 
     def optimizer_groups(self, weight_decay: float):
         decay = [p for p in self.parameters() if p.dim() >= 2]

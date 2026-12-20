@@ -121,6 +121,9 @@ def test_train_resume_and_generate(synthetic_cache, tmp_path):
     assert json.loads((run / "config.json").read_text())["name"] == "smoke"
 
     gen = Generator.load(run / "best.pt", device="cpu")
+    assert gen.conditional and gen.run_cfg["name"] == "smoke"  # the run config travels with best.pt
+    cfg["conditions"]["dropout"] = {"all": 1.0, "each": 0.0}
+    assert not Generator(gen.model, gen.spec, gen.info, gen.tokenizer, gen.grammar, 0, cfg).conditional
     tokens, score = gen.piece({"composer": "Chopin", "density": "mittel"}, seconds=5, seed=0, cfg_scale=1.5)
     assert len(tokens) > 0 and score.note_num() > 0
     stats = gen.measure(tokens)

@@ -8,9 +8,9 @@ später Fließtext.
 |---|---|---|
 | 1 | Datensatz verstehen: Download, Prüfung, Audit, Komponisten-Klassen | fertig |
 | 2 | Tokenisierung prüfen: Pedal, Round-Trip, Token-Cache | fertig |
-| 3 | Training: Baseline (alle Conditions `ANY`) und bedingtes Modell | Code fertig, Training in Colab |
-| 4 | Conditioning auswerten: Treffgenauigkeit, CFG, Hörvergleich | Code fertig (Notebook 03) |
-| 5 | Experimente: BPE, Pedal-Tokens, Kontextlänge, Modellgröße, Tempo, mehr Daten | offen |
+| 3 | Training: Baseline (alle Conditions `ANY`) und bedingtes Modell | fertig (`baseline_v1`, `cond_v1`) |
+| 4 | Conditioning auswerten: Treffgenauigkeit, CFG, Hörvergleich | fertig (Notebook 03) |
+| 5 | Experimente: Bewertung mit Kennzahlen, Kontextlänge, mehr Daten, Modellgröße, BPE, Tempo | läuft: Notebook 04, Kontext 2048 |
 | 6 | Fließtext → Condition-Schema | offen |
 
 ## Befunde aus Phase 1–2
@@ -34,12 +34,17 @@ Alle 1.276 MIDI-Dateien wurden lokal gemessen.
 |---|---|---|
 | `02_training.ipynb` | Training starten oder fortsetzen, Lernkurven, erste Hörproben | T4-GPU |
 | `03_generieren.ipynb` | Stücke mit Vorgaben erzeugen, Komponisten-Vergleich, Test der Treffgenauigkeit | GPU oder CPU |
+| `04_bewerten.ipynb` | Modelle mit Kennzahlen und festen Hörproben vergleichen | T4-GPU empfohlen |
 
 **Configs** in `configs/train/`:
 
 - `smoke`: Mini-Modell (0,5 Mio. Parameter), Funktionstest.
 - `baseline_v1`: 19,5 Mio. Parameter, 6 Layer, d=512, Kontext 1024 Tokens (≈ 28 s Musik), 150 Mio. Tokens (≈ 7 Epochen). Alle Conditions stehen auf `ANY`.
 - `cond_v1`: dasselbe Modell mit Conditions, 300 Mio. Tokens.
+- `cond_v1_ctx2048`: wie `cond_v1`, aber mit 2048 Tokens Kontext. Tokens pro Schritt und insgesamt bleiben gleich, damit der Vergleich nur die Kontextlänge misst.
+
+**Gemessen auf einer Colab-T4:** etwa 52.000 Tokens/s. `baseline_v1` brauchte rund 50 Minuten und erreichte einen Val-Loss von 2,10 (ohne Vorgaben).
+Der Val-Loss sank bis zum letzten Schritt, Overfitting trat also nicht auf.
 
 **Modell:** Llama-artiger Decoder (RoPE, RMSNorm, SwiGLU, gebundene Embeddings) in reinem PyTorch.
 Das Paket `transformers` wird bewusst nicht verwendet, weil es mit dem `tokenizers`-Pin kollidieren würde.
@@ -66,14 +71,28 @@ Das Paket `transformers` wird bewusst nicht verwendet, weil es mit dem `tokenize
 - **Stopp:** Die Generierung endet nach der gewünschten Zahl von Sekunden.
 - **Gut abgedeckte Vorgaben klingen am besten:** Komponisten mit viel Trainingsmaterial und häufige Kombinationen, also leise mit wenigen Noten pro Sekunde, laut mit vielen. Je dichter die Musik, desto kürzer sollte das Stück sein: Bei Dichte „sehr niedrig“ reicht der Kontext für etwa 49 s, bei „sehr hoch“ nur für etwa 14 s. Danach vergisst das Modell immer wieder die ältere Hälfte. Beispiele stehen in Notebook 03.
 
+## Bewerten (Phase 5)
+
+Notebook 04 vergleicht beliebig viele fertige Läufe. Echte und erzeugte Ausschnitte sind gleich lang (1000 Tokens) und beginnen mitten in einem Stück.
+Die echten stammen aus dem Test-Split.
+
+- **Loss nach Token-Art:** TimeShift, Pitch, Velocity und Duration getrennt, jeweils mit und ohne Vorgaben.
+- **Notenstatistik:** 11 Merkmale, z. B. Dichte, Tonumfang, Tonklassen-Entropie, gleichzeitig klingende Töne und Notendauer. Für jedes Merkmal wird gemessen, wie stark sich die Verteilungen von echter und erzeugter Musik überlappen.
+- **Fréchet Music Distance** mit CLaMP-2-Embeddings, die Standard-Kennzahl der Literatur. Das Paket braucht `transformers` und läuft deshalb in einer eigenen Umgebung.
+- **Komponisten-Treue:** Ein linearer Klassifikator auf den inneren Zuständen von `baseline_v1` prüft, ob ein erzeugtes „Chopin“-Stück als Chopin erkannt wird. Seine Trefferquote auf echter Musik ist die Obergrenze.
+- **Treffsicherheit** bei Dichte und Dynamik sowie **feste Hörproben** mit gleichem Seed für alle Modelle.
+
+Die Tabellen landen mit Zeitstempel in `MyDrive/musGen/runs/bewertung/`.
+
 ## Struktur
 
 ```
 configs/tokenizer/tsd_v1.json            Tokenizer-Einstellungen (ein Experiment = eine Datei)
-configs/train/*.json                     Trainings-Configs (smoke, baseline_v1, cond_v1)
+configs/train/*.json                     Trainings-Configs (smoke, baseline_v1, cond_v1, cond_v1_ctx2048)
 notebooks/01_daten_und_tokenizer.ipynb   Colab: Phase 1–2 komplett
 notebooks/02_training.ipynb              Colab: Training (GPU)
 notebooks/03_generieren.ipynb            Colab: Generieren mit Vorgaben
+notebooks/04_bewerten.ipynb              Colab: Modelle mit Kennzahlen vergleichen
 src/musgen/
   data/maestro.py        Download + SHA256, MIDI-Extraktion (auch aus dem 101-GB-Archiv), Metadaten, Komponisten-Klassen
   data/midi.py           Laden mit symusic, Pedal einrechnen, Notenarrays in Sekunden, Ausschnitte
@@ -82,15 +101,19 @@ src/musgen/
   tokenization/roundtrip.py   MIDI → Tokens → MIDI mit Fehlermaßen
   tokenization/cache.py       Token-Cache pro Split (uint16-Tokens, Offsets, Noten, Metadaten)
   model/gpt.py           Decoder (RoPE, RMSNorm, SwiGLU) mit KV-Cache
-  model/generate.py      Sampling: Grammatik-Maske, gleitendes Fenster, CFG
+  model/generate.py      Sampling: Grammatik-Maske, gleitendes Fenster, CFG; Batch-Sampling für Auswerte-Sätze
   training/conditions.py Condition-Schnittstelle: Dict ↔ Präfix-Tokens, Stufen-Grenzen
   training/data.py       Trainingsfenster, Augmentation per Lookup-Tabelle, Condition-Labels
   training/train.py      Trainingsschleife mit Evaluation und Checkpoints
   inference.py           Checkpoint laden, Stück erzeugen, Ergebnis nachmessen
+  evaluation/sets.py     gleich lange Ausschnitte: echt (Token-Cache) und erzeugt
+  evaluation/metrics.py  Loss nach Token-Art, Notenstatistik, Fréchet-Distanz, Treffsicherheit
+  evaluation/probe.py    Komponisten-Klassifikator auf den inneren Zuständen eines Modells
+  evaluation/clamp2_embed.py   CLaMP-2-Embeddings für FMD (läuft in eigener Umgebung)
   plots.py               Lernkurven
   audio.py               MIDI → WAV mit FluidSynth (zum Anhören in Colab)
   cli.py                 Kommandozeile für lokale Läufe
-tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen)
+tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen, Bewertung)
 ```
 
 ## Lokal
@@ -129,6 +152,7 @@ Echtes Training gehört auf die GPU in Colab: Lokal schafft die CPU nur rund 2.0
 | 01 · Daten und Tokenizer (CPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/01_daten_und_tokenizer.ipynb) |
 | 02 · Training (T4-GPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/02_training.ipynb) |
 | 03 · Generieren (GPU oder CPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/03_generieren.ipynb) |
+| 04 · Bewerten (T4-GPU empfohlen) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/04_bewerten.ipynb) |
 
 Für Notebook 01 reicht die CPU-Laufzeit, so bleibt das GPU-Kontingent fürs Training.
 Notebook 02 speichert Checkpoints in `MyDrive/musGen/runs/<name>/` und setzt nach einem Abbruch dort fort.
@@ -146,7 +170,7 @@ Die Ergebnisse liegen danach in `MyDrive/musGen/artifacts/` (`audit/`, `roundtri
 ## Bekannte Stolpersteine
 
 - **tokenizers 1.0** hat `tokenizers.trainers` entfernt, daran scheitert MidiTok 3.1.1 schon beim Import. Deshalb ist `tokenizers<1.0` gepinnt.
-  Für Phase 3 ist zu prüfen, ob das in Colab vorinstallierte `transformers` damit zusammenpasst.
+  musgen selbst nutzt `transformers` nicht. Nur die FMD-Messung (CLaMP 2) braucht es; sie läuft deshalb in Notebook 04 in einer eigenen Umgebung mit `transformers<5`.
 - **symusic 0.6.0:** `Synthesizer.render()` funktioniert nicht. Zum Anhören wird deshalb FluidSynth verwendet, das auch das Sustain-Pedal korrekt umsetzt.
 - **MidiTok 3.1:** `use_time_signatures` und `use_pitchdrum_tokens` sind standardmäßig an. Die Config schaltet beide explizit aus.
 - **symusic `clip(..., clip_end=True)`** entfernt Noten, die über das Ende hinausklingen, statt sie zu kürzen. `excerpt()` nutzt deshalb `clip_end=False`.

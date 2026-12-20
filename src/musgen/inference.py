@@ -26,6 +26,13 @@ class Generator:
     tokenizer: miditok.MusicTokenizer
     grammar: TSDGrammar
     step: int
+    run_cfg: dict | None = None
+
+    @property
+    def conditional(self) -> bool:
+        """Trained with real conditions (the baseline only ever saw the ANY prefix)."""
+        dropout = ((self.run_cfg or {}).get("conditions") or {}).get("dropout") or {}
+        return dropout.get("all", 0.0) < 1.0
 
     @classmethod
     def load(cls, checkpoint: str | Path, device=None) -> "Generator":
@@ -41,7 +48,7 @@ class Generator:
             tokenizer = getattr(miditok, name)(params=path)
         info = TokenInfo(tokenizer.vocab)
         return cls(model, ConditionSpec.from_dict(ckpt["spec"]), info, tokenizer,
-                   TSDGrammar(info, model.cfg.vocab_size, device), ckpt["step"])
+                   TSDGrammar(info, model.cfg.vocab_size, device), ckpt["step"], ckpt.get("run_cfg"))
 
     def piece(self, condition: dict | None = None, seconds: float = 30.0, temperature: float = 1.0,
               top_p: float = 0.95, cfg_scale: float = 1.0, seed: int | None = None,

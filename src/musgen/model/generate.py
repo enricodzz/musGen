@@ -54,6 +54,66 @@ def _sample(logits: torch.Tensor, temperature: float, top_p: float, generator) -
     return int(torch.multinomial(probs, 1, generator=generator))
 
 
+def _sample_batch(logits: torch.Tensor, temperature: float, top_p: float, generator) -> torch.Tensor:
+    """One token per row of ``logits`` (B, V)."""
+    if temperature <= 0:
+        return logits.argmax(-1)
+    probs = torch.softmax(logits / temperature, dim=-1)
+    if top_p < 1.0:
+        sorted_p, idx = torch.sort(probs, descending=True, dim=-1)
+        sorted_p[(torch.cumsum(sorted_p, dim=-1) - sorted_p) > top_p] = 0.0
+        probs = torch.zeros_like(probs).scatter_(-1, idx, sorted_p)
+    return torch.multinomial(probs, 1, generator=generator).squeeze(-1)
+
+
+@torch.no_grad()
+def generate_batch(model, conds: list[list[int]], n_tokens: int, grammar: TSDGrammar,
+                   temperature: float = 1.0, top_p: float = 0.95, cfg_scale: float = 1.0,
+                   uncond: list[int] | None = None, primer: list[int] | None = None,
+                   eos_id: int | None = None, seed: int | None = None) -> list[list[int]]:
+    """Exactly ``n_tokens`` music tokens for every condition prefix in ``conds``, all at once.
+
+    Meant for evaluation sets of equal-length excerpts: there is no sliding window (prefix,
+    primer and ``n_tokens`` must fit into the context) and ``eos_id`` is never sampled.
+    """
+    model.eval()
+    device = next(model.parameters()).device
+    B, P = len(conds), len(conds[0])
+    primer = list(primer or [])
+    if any(len(c) != P for c in conds):
+        raise ValueError("all condition prefixes must have the same length")
+    if P + len(primer) + n_tokens > model.cfg.context:
+        raise ValueError(f"{P + len(primer) + n_tokens} tokens do not fit into context {model.cfg.context}")
+    use_cfg = cfg_scale != 1.0
+    if use_cfg and (uncond is None or len(uncond) != P):
+        raise ValueError("classifier-free guidance needs an unconditional prefix of the same length")
+    rows = [list(c) + primer for c in conds] + ([list(uncond) + primer] * B if use_cfg else [])
+    generator = torch.Generator(device=device)
+    if seed is None:
+        generator.seed()
+    else:
+        generator.manual_seed(seed)
+    allowed = grammar.allowed.clone()
+    if eos_id is not None:
+        allowed[:, eos_id] = False
+    kind = torch.tensor(grammar.kind, device=device)
+    state = torch.full((B,), grammar.state_after(primer[-1]) if primer else START, dtype=torch.long, device=device)
+
+    logits, cache = model(torch.tensor(rows, device=device), use_cache=True)
+    logits = logits[:, -1].float()
+    out = torch.empty((B, n_tokens), dtype=torch.long, device=device)
+    for t in range(n_tokens):
+        mixed = logits[B:] + cfg_scale * (logits[:B] - logits[B:]) if use_cfg else logits
+        token = _sample_batch(mixed.masked_fill(~allowed[state], float("-inf")), temperature, top_p, generator)
+        out[:, t] = token
+        state = kind[token]
+        if t + 1 < n_tokens:
+            step = torch.cat([token, token]) if use_cfg else token
+            logits, cache = model(step[:, None], cache=cache, use_cache=True)
+            logits = logits[:, -1].float()
+    return out.tolist()
+
+
 @torch.no_grad()
 def generate(model, cond: list[int], max_new_tokens: int, primer: list[int] | None = None,
              grammar: TSDGrammar | None = None, temperature: float = 1.0, top_p: float = 0.95,
