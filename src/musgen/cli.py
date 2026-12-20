@@ -5,6 +5,7 @@
     python -m musgen.cli audit     --data data/maestro-v3.0.0 --out artifacts/audit
     python -m musgen.cli roundtrip --data data/maestro-v3.0.0 --config configs/tokenizer/tsd_v1.json --split validation
     python -m musgen.cli cache     --data data/maestro-v3.0.0 --config configs/tokenizer/tsd_v1.json --out artifacts/cache
+    python -m musgen.cli pianocore --config configs/data/pianocore_v1.json --maestro data/maestro-v3.0.0
     python -m musgen.cli train     --config configs/train/smoke.json --cache artifacts/cache/tsd_v1
     python -m musgen.cli generate  --checkpoint artifacts/runs/smoke/best.pt --out sample.mid --composer chopin
 """
@@ -20,6 +21,37 @@ from pathlib import Path
 def _write_json(obj, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _pianocore(args) -> int:
+    from .data import pianocore as pc
+    from .data.maestro import CSV_NAME
+
+    cfg = pc.load_config(args.config)
+    data = Path(args.data)
+    selection, matches = pc.build_selection(data, Path(args.maestro) / CSV_NAME, cfg)
+    report = data / cfg["name"]
+    report.mkdir(parents=True, exist_ok=True)
+    selection.drop(columns=["composer_name"]).to_csv(report / "selection.csv", index=False)
+    matches.to_csv(report / "heldout_matches.csv", index=False)
+    hours = (selection.groupby("split")["performance_duration"].sum() / 3600).round(1).to_dict()
+    print(json.dumps({"selection": {s: {"performances": int((selection["split"] == s).sum()),
+                                        "works": int(selection.loc[selection["split"] == s, "work"].nunique()),
+                                        "hours": hours[s]} for s in hours},
+                      "excluded_works": int(matches["work"].nunique()), "report": str(report)}, indent=2))
+    steps = {s for s in args.steps.split(",") if s}
+    if not steps & {"extract", "cache"}:
+        return 0
+    paths = pc.extract(pc.download(pc.ZIP_NAME, data), selection, data / "midi")
+    if "cache" in steps:
+        from .tokenization.cache import build_cache
+        from .tokenization.tokenizer import load_config
+        tok = load_config(args.tokenizer)
+        summary = build_cache(pc.cache_table(selection, paths), tok, args.cache, workers=args.workers,
+                              splits=("train", "validation"), name=f"{tok['name']}_{cfg['name']}",
+                              columns=pc.CACHE_COLUMNS, normalize=True, skip_errors=True)
+        print(json.dumps(summary, indent=2))
+    return 0
 
 
 def main(argv=None) -> int:
@@ -45,6 +77,16 @@ def main(argv=None) -> int:
             a.add_argument("--split", default="validation")
             a.add_argument("--limit", type=int, default=None)
         a.add_argument("--out", default=f"artifacts/{name}")
+
+    a = sub.add_parser("pianocore", help="PianoCoRe as extra training data: select, extract, tokenize")
+    a.add_argument("--config", default="configs/data/pianocore_v1.json")
+    a.add_argument("--maestro", default="data/maestro-v3.0.0", help="MAESTRO root, for its held-out works")
+    a.add_argument("--data", default="data/pianocore", help="folder for downloads and extracted MIDI")
+    a.add_argument("--tokenizer", default="configs/tokenizer/tsd_v1.json")
+    a.add_argument("--cache", default="artifacts/cache")
+    a.add_argument("--steps", default="extract,cache",
+                   help="select (only the selection and its report), extract, cache; comma-separated")
+    a.add_argument("--workers", type=int, default=None)
 
     a = sub.add_parser("train", help="train or resume a model (run folder = <runs>/<config name>)")
     a.add_argument("--config", required=True)
@@ -92,6 +134,8 @@ def main(argv=None) -> int:
         zip_path = download(Path(args.out) / "maestro-v3.0.0-midi.zip")
         print(extract_midi(zip_path, args.out))
         return 0
+    if args.cmd == "pianocore":
+        return _pianocore(args)
 
     from .data.maestro import load_metadata
     df = load_metadata(args.data)

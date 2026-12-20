@@ -10,7 +10,7 @@ später Fließtext.
 | 2 | Tokenisierung prüfen: Pedal, Round-Trip, Token-Cache | fertig |
 | 3 | Training: Baseline (alle Conditions `ANY`) und bedingtes Modell | fertig (`baseline_v1`, `cond_v1`) |
 | 4 | Conditioning auswerten: Treffgenauigkeit, CFG, Hörvergleich | fertig (Notebook 03) |
-| 5 | Experimente: Bewertung mit Kennzahlen, Kontextlänge, mehr Daten, Modellgröße, BPE, Tempo | läuft: Notebook 04, Kontext 2048 |
+| 5 | Experimente: Bewertung mit Kennzahlen, Kontextlänge, mehr Daten, Modellgröße, BPE, Tempo | läuft: Bewertung und Kontext 2048 ausgewertet, PianoCoRe als Zusatzdaten aufbereitet |
 | 6 | Fließtext → Condition-Schema | offen |
 
 ## Befunde aus Phase 1–2
@@ -84,18 +84,62 @@ Die echten stammen aus dem Test-Split.
 
 Die Tabellen landen mit Zeitstempel in `MyDrive/musGen/runs/bewertung/`.
 
+**Erste Ergebnisse** (baseline_v1, cond_v1, cond_v1_ctx2048):
+
+- **Kontext 2048 nutzt das Modell:** Val-Loss 2,03 auf vollen Fenstern gegen 2,07 bei cond_v1, vor allem bei Tonhöhen und Rhythmus. Lange Hörproben halten besser zusammen.
+- **Dafür folgt ctx2048 den Vorgaben schlechter:** Dichte und Dynamik genau getroffen in 45–47 % statt 62–77 %, Komponisten seltener erkannt. Ein Mittelwert über eine Minute sagt wenig über die einzelne Stelle; Vorgaben pro Abschnitt sollen das beheben.
+- **Komponisten-Vorgaben wirken:** Erzeugte Stücke werden oft häufiger erkannt als echte. Ausnahme ist Mozart mit nur 3,9 Trainingsstunden.
+- **Allen Modellen fehlen die Extreme:** zu kurze Noten, weniger gleichzeitig klingende Töne, kleinerer Tonumfang. Ein Grund ist wahrscheinlich top-p 0,95, das die seltensten Tokens abschneidet.
+
+## Zusatzdaten: PianoCoRe (Phase 5)
+
+[PianoCoRe 1.0](https://zenodo.org/records/19186016) sammelt rund 250.000 Klavier-Aufnahmen. Außer den ASAP-Zeilen (das sind MAESTRO-Aufnahmen)
+ist alles aus Audio transkribiert. Die Auswahl in `configs/data/pianocore_v1.json` wird ein eigener Token-Cache neben dem von MAESTRO,
+mit demselben Tokenizer. Der MAESTRO-Cache bleibt unverändert.
+
+| | Train | Validierung |
+|---|---|---|
+| Aufnahmen | 25.467 | 528 |
+| Werke | 4.427 | 528 |
+| Stunden | 2.117 | 54 |
+| Tokens | 235 Mio. | 6 Mio. |
+
+Zum Vergleich MAESTRO-Train: 585 Werke, 159 Stunden, 21 Mio. Tokens.
+
+- **Auswahl:** Tier B mit dem Etikett „high quality“. Im Train-Split höchstens 10 Aufnahmen pro Werk, die mit der besten Qualitätswertung zuerst.
+  Beliebte Werke kommen in PianoCoRe bis zu 1.878-mal vor; ohne Grenze wären es 15.000 Stunden mit viel Wiederholung.
+  Die Rangfolge steht im Cache (Spalte `rank`), ein Training kann also auch weniger Aufnahmen pro Werk nehmen.
+  Validierung: eine Aufnahme pro Werk aus dem Test-Split von PianoCoRe.
+- **MAESTRO-Testwerke fliegen raus**, in allen Einspielungen: 456 Werke. Werkverzeichnisnummern (Op., BWV, D., K., S., Hob., WoO, L.)
+  lösen die meisten Titel auf, die übrigen stehen von Hand geprüft in `configs/data/pianocore_maestro_heldout.csv`.
+  Ist ein Titel aus MAESTRO-Validierung oder -Test weder automatisch noch in der Tabelle abgedeckt, bricht die Auswahl ab.
+  Alle Treffer schreibt der Befehl nach `data/pianocore/pianocore_v1/heldout_matches.csv`.
+- **Quellen im Train-Split:** Aria-AMT 1.246 h, Transkun V2 507 h, ByteDance 226 h, ATEPP 138 h. Die Spalte `source` in `pieces.csv`
+  ist die Grundlage für ein Herkunfts-Token.
+- **Audit aller 25.995 Dateien:** Jede hat eine Spur und ein festes Tempo von 120 BPM, wie bei MAESTRO. Das Pedal ist im Median 60 % der Zeit
+  gedrückt (MAESTRO: 68 %). Aria-AMT und ByteDance rechnen es schon in die Notenlängen ein, Transkun und ATEPP nicht;
+  nach dem Einrechnen liegen die Notendauern nah beieinander, bei ATEPP etwas kürzer.
+- **Round-Trip** auf 200 Dateien aus allen Quellen: alle Noten zurück, Onset-Fehler im Mittel 5 ms. PianoCoRe hat 31 Tokens/s (MAESTRO: 37)
+  und ist ruhiger: Unter MAESTROs Stufengrenzen fallen 30 % der Fenster in Dichte „sehr niedrig“.
+
+Erzeugt wird der Cache lokal mit `python -m musgen.cli pianocore` oder in Notebook 01, Abschnitt 7. Er landet in
+`artifacts/cache/tsd_v1_pianocore_v1/` und ist rund 850 MB groß. Auf einem Laptop mit 8 Threads dauert das Tokenisieren knapp eine Stunde.
+
 ## Struktur
 
 ```
 configs/tokenizer/tsd_v1.json            Tokenizer-Einstellungen (ein Experiment = eine Datei)
 configs/train/*.json                     Trainings-Configs (smoke, baseline_v1, cond_v1, cond_v1_ctx2048)
+configs/data/pianocore_v1.json           Auswahl der PianoCoRe-Zusatzdaten
+configs/data/pianocore_maestro_heldout.csv   MAESTRO-Testwerke, die keine Werkverzeichnisnummer auflöst (von Hand geprüft)
 notebooks/01_daten_und_tokenizer.ipynb   Colab: Phase 1–2 komplett
 notebooks/02_training.ipynb              Colab: Training (GPU)
 notebooks/03_generieren.ipynb            Colab: Generieren mit Vorgaben
 notebooks/04_bewerten.ipynb              Colab: Modelle mit Kennzahlen vergleichen
 src/musgen/
   data/maestro.py        Download + SHA256, MIDI-Extraktion (auch aus dem 101-GB-Archiv), Metadaten, Komponisten-Klassen
-  data/midi.py           Laden mit symusic, Pedal einrechnen, Notenarrays in Sekunden, Ausschnitte
+  data/midi.py           Laden mit symusic, Pedal einrechnen, auf 120 BPM vereinheitlichen, Notenarrays, Ausschnitte
+  data/pianocore.py      PianoCoRe: Download + MD5, Abgleich mit MAESTRO-Testwerken, Auswahl, Extraktion
   data/audit.py          Datensatz-Audit
   tokenization/tokenizer.py   Config → MidiTok-Tokenizer, encode/decode
   tokenization/roundtrip.py   MIDI → Tokens → MIDI mit Fehlermaßen
@@ -113,7 +157,7 @@ src/musgen/
   plots.py               Lernkurven
   audio.py               MIDI → WAV mit FluidSynth (zum Anhören in Colab)
   cli.py                 Kommandozeile für lokale Läufe
-tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen, Bewertung)
+tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen, Bewertung, PianoCoRe)
 ```
 
 ## Lokal
@@ -134,6 +178,13 @@ python -m venv .venv
 ```
 
 Die Ergebnisse landen in `artifacts/`. Das Audit dauert etwa 40 s, der Cache etwa 7 min.
+
+```powershell
+# PianoCoRe als Zusatzdaten: Metadaten + MIDI-Archiv laden (3,1 GB, MD5-geprüft), auswählen, auspacken, tokenisieren
+.venv\Scripts\python -m musgen.cli pianocore --config configs/data/pianocore_v1.json --maestro data/maestro-v3.0.0 --workers 8
+# nur die Auswahl und die Liste der ausgeschlossenen MAESTRO-Testwerke, ohne Download des Archivs
+.venv\Scripts\python -m musgen.cli pianocore --steps select
+```
 
 ```powershell
 # Funktionstest des Trainings auf der CPU (~6 min) und ein Stück daraus
@@ -167,6 +218,10 @@ Ohne GitHub geht es auch so: `REPO_URL = ""` setzen und den Projektordner nach `
 
 Die Ergebnisse liegen danach in `MyDrive/musGen/artifacts/` (`audit/`, `roundtrip/`, `cache/tsd_v1/`, `composer_classes.json`).
 
+Abschnitt 7 von Notebook 01 baut den PianoCoRe-Cache `cache/tsd_v1_pianocore_v1/`. Mit den 2 Threads der Colab-CPU dauert das voraussichtlich
+mehrere Stunden. Schneller: den lokal gebauten Ordner `artifacts/cache/tsd_v1_pianocore_v1` nach `MyDrive/musGen/artifacts/cache/` hochladen.
+Das Notebook erkennt einen vollständigen Cache an seiner `summary.json` und überspringt dann das Tokenisieren.
+
 ## Bekannte Stolpersteine
 
 - **tokenizers 1.0** hat `tokenizers.trainers` entfernt, daran scheitert MidiTok 3.1.1 schon beim Import. Deshalb ist `tokenizers<1.0` gepinnt.
@@ -179,6 +234,8 @@ Die Ergebnisse liegen danach in `MyDrive/musGen/artifacts/` (`audit/`, `roundtri
 
 ## Daten und Lizenz
 
-MAESTRO v3.0.0 (Google LLC) steht unter [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+MAESTRO v3.0.0 (Google LLC) und PianoCoRe 1.0 stehen beide unter [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
 Daten, Caches und Hörproben gehören deshalb nicht ins Repo; die `.gitignore` schließt sie aus.
-Quelle: Hawthorne et al., *Enabling Factorized Piano Music Modeling and Generation with the MAESTRO Dataset*, ICLR 2019.
+
+- **MAESTRO:** Hawthorne et al., *Enabling Factorized Piano Music Modeling and Generation with the MAESTRO Dataset*, ICLR 2019.
+- **PianoCoRe:** *PianoCoRe: Combined and Refined Piano MIDI Dataset*, TISMIR 2026, [doi:10.5334/tismir.333](https://doi.org/10.5334/tismir.333), Daten auf [Zenodo](https://zenodo.org/records/19186016).

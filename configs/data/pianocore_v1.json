@@ -1,0 +1,11 @@
+{
+  "name": "pianocore_v1",
+  "description": "PianoCoRe 1.0 tier B, quality label 'high quality', without the ASAP rows (= MAESTRO) and without every work that MAESTRO holds out for validation or test. Train: PianoCoRe's train split, at most 10 performances per work (best prob_high_quality first). Validation: PianoCoRe's test split, 1 performance per work.",
+  "tier_b": true,
+  "quality_labels": ["high quality"],
+  "exclude_datasets": ["ASAP"],
+  "exclude_maestro_splits": ["validation", "test"],
+  "heldout_table": "pianocore_maestro_heldout.csv",
+  "max_per_work": 10,
+  "validation_per_work": 1
+}

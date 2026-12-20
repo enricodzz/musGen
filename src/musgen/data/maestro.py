@@ -21,35 +21,41 @@ OTHER = "OTHER"
 _KEEP_SUFFIXES = (".midi", ".mid", ".csv", ".json")
 
 
-def sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
-    h = hashlib.sha256()
+def file_hash(path: str | Path, algorithm: str = "sha256", chunk_size: int = 1 << 20) -> str:
+    h = hashlib.new(algorithm)
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(chunk_size), b""):
             h.update(block)
     return h.hexdigest()
 
 
+def sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
+    return file_hash(path, "sha256", chunk_size)
+
+
 def download(
     dest: str | Path,
     url: str = MIDI_ZIP_URL,
     expected_sha256: str | None = MIDI_ZIP_SHA256,
+    algorithm: str = "sha256",
 ) -> Path:
-    """Download ``url`` to ``dest`` and verify its SHA256.
+    """Download ``url`` to ``dest`` and verify its checksum (``algorithm``: sha256 or md5).
 
     Skips the download if ``dest`` already exists with the expected hash.
     """
     dest = Path(dest)
-    if dest.exists() and (expected_sha256 is None or sha256(dest) == expected_sha256):
+    expected = expected_sha256
+    if dest.exists() and (expected is None or file_hash(dest, algorithm) == expected):
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
     with urllib.request.urlopen(url, timeout=60) as response, open(tmp, "wb") as f:
         shutil.copyfileobj(response, f, length=1 << 20)
-    if expected_sha256 is not None:
-        got = sha256(tmp)
-        if got != expected_sha256:
+    if expected is not None:
+        got = file_hash(tmp, algorithm)
+        if got != expected:
             tmp.unlink()
-            raise ValueError(f"SHA256 mismatch for {url}: expected {expected_sha256}, got {got}")
+            raise ValueError(f"{algorithm.upper()} mismatch for {url}: expected {expected}, got {got}")
     tmp.replace(dest)
     return dest
 

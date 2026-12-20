@@ -11,15 +11,59 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from symusic import ControlChange, Note, Pedal, Score
+from symusic import ControlChange, Note, Pedal, Score, Tempo, Track
 
 SUSTAIN_CC = 64
 PEDAL_THRESHOLD = 64  # value >= 64 means "down"; symusic derives its Pedal objects the same way
 SUSTAIN_MODES = ("bake", "tokens", "none")
+FIXED_BPM = 120.0  # MAESTRO's placeholder tempo; the tokenizer's time grid assumes it
 
 
 def load_score(path: str | Path) -> Score:
     return Score.from_file(str(path))
+
+
+def is_normalized(score: Score, bpm: float = FIXED_BPM) -> bool:
+    """At most one track and at most one tempo event, ``bpm`` at time 0 (like every MAESTRO file)."""
+    return len(score.tracks) <= 1 and len(score.tempos) <= 1 and \
+        all(t.time == 0 and abs(t.qpm - bpm) < 1e-3 for t in score.tempos)
+
+
+def normalize_score(score: Score, bpm: float = FIXED_BPM) -> Score:
+    """One piano track at a single tempo of ``bpm``, so that ticks mean the same seconds as in MAESTRO.
+
+    The tokenizer counts time in beats and assumes MAESTRO's fixed 120 BPM. Files with other or
+    changing tempos are re-timed through seconds; the notes and control changes of all non-drum
+    tracks are merged into one track. Files that already fit are returned unchanged.
+    """
+    if is_normalized(score, bpm):
+        return score
+    sec = score.to("second")
+    ticks_per_s = score.tpq * bpm / 60.0
+    tracks = [t for t in sec.tracks if not t.is_drum]
+    notes = [t.notes.numpy() for t in tracks]
+    controls = [t.controls.numpy() for t in tracks]
+
+    def cat(parts, key, dtype):
+        return np.concatenate([p[key] for p in parts]).astype(dtype) if parts else np.zeros(0, dtype)
+
+    start = np.rint(cat(notes, "time", np.float64) * ticks_per_s).astype(np.int64)
+    end = np.rint((cat(notes, "time", np.float64) + cat(notes, "duration", np.float64)) * ticks_per_s).astype(np.int64)
+    pitch, velocity = cat(notes, "pitch", np.int8), cat(notes, "velocity", np.int8)
+    order = np.lexsort((pitch, start))
+    cc_time = np.rint(cat(controls, "time", np.float64) * ticks_per_s).astype(np.int32)
+    cc_order = np.argsort(cc_time, kind="stable")
+
+    out = Score(score.tpq)
+    out.tempos.append(Tempo(0, bpm))
+    track = Track("Piano", 0, False)
+    track.notes = Note.from_numpy(time=start[order].astype(np.int32),
+                                  duration=np.maximum(end - start, 1)[order].astype(np.int32),
+                                  pitch=pitch[order], velocity=velocity[order])
+    track.controls = ControlChange.from_numpy(time=cc_time[cc_order], number=cat(controls, "number", np.uint8)[cc_order],
+                                              value=cat(controls, "value", np.uint8)[cc_order])
+    out.tracks.append(track)
+    return out
 
 
 def pedal_intervals(times: np.ndarray, values: np.ndarray, end: float,
