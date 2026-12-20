@@ -1,0 +1,18 @@
+{
+  "name": "mix_v1",
+  "description": "Stage A: the model of cond_v1_ctx2048 (same size, context and token budget) trained on MAESTRO (15 %) and PianoCoRe (85 %), with a source token, every composer with at least 10 h as a class, and density/dynamics as control tokens per 10-s segment. Fine-tuned afterwards as mix_v1_ft.",
+  "data": [
+    {"cache": "tsd_v1", "weight": 0.15},
+    {"cache": "tsd_v1_pianocore_v1", "weight": 0.85}
+  ],
+  "validation": "tsd_v1",
+  "model": {"context": 2048, "n_layer": 6, "n_head": 8, "d_model": 512, "ffn_hidden": 1408, "dropout": 0.1},
+  "conditions": {"bins": 5, "min_composer_hours": 10, "segment_s": 10, "sources": true,
+                 "dropout": {"all": 0.1, "each": 0.15, "segment": 0.1, "source": 0.1}},
+  "augment": {"transpose": 3, "velocity_shift": 2, "stretch": [0.95, 0.975, 1.0, 1.025, 1.05]},
+  "train": {
+    "micro_batch": 8, "grad_accum": 2, "total_tokens": 300000000,
+    "lr": 0.0006, "min_lr_ratio": 0.1, "warmup_steps": 200, "weight_decay": 0.1, "betas": [0.9, 0.95], "grad_clip": 1.0,
+    "eval_every": 250, "eval_windows": 128, "log_every": 50, "save_every_min": 10, "seed": 0, "compile": false
+  }
+}

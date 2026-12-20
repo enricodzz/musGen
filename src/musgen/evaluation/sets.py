@@ -38,16 +38,19 @@ def reference_excerpts(ds: WindowDataset, n: int, length: int, seed: int = 0,
 def model_excerpts(gen, n: int, length: int, condition: dict | None = None, batch_size: int = 64,
                    temperature: float = 1.0, top_p: float = 0.95, cfg_scale: float = 1.0,
                    seed: int = 0) -> list[np.ndarray]:
-    """``n`` excerpts of ``length`` tokens from a :class:`musgen.inference.Generator`.
+    """``n`` excerpts of ``length`` music tokens from a :class:`musgen.inference.Generator`.
 
-    Like the reference excerpts they start without BOS, i.e. "somewhere in a piece".
+    Like the reference excerpts they start without BOS, i.e. "somewhere in a piece". Models with
+    segment conditions get their control tokens inserted; their excerpts can end a little early
+    when the context is full.
     """
     cond = gen.spec.encode(condition)
     out: list[list[int]] = []
     for b, start in enumerate(range(0, n, batch_size)):
         out += generate_batch(gen.model, [cond] * min(batch_size, n - start), length, gen.grammar,
                               temperature=temperature, top_p=top_p, cfg_scale=cfg_scale,
-                              uncond=gen.spec.any_prefix(), eos_id=gen.info.eos_id, seed=seed * 1000 + b)
+                              uncond=gen.spec.any_prefix(), eos_id=gen.info.eos_id, seed=seed * 1000 + b,
+                              **gen.control_kwargs(condition))
     return [np.array(x, dtype=np.int64) for x in out]
 
 

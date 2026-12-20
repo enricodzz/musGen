@@ -1,0 +1,18 @@
+{
+  "name": "mix_v1_ft",
+  "description": "Stage A, step 2: mix_v1 fine-tuned on MAESTRO only (30 M tokens, about 2 epochs, lower learning rate). Starts from mix_v1/best.pt and keeps its conditions.",
+  "init_from": "mix_v1",
+  "data": [
+    {"cache": "tsd_v1", "weight": 1.0}
+  ],
+  "validation": "tsd_v1",
+  "model": {"context": 2048, "n_layer": 6, "n_head": 8, "d_model": 512, "ffn_hidden": 1408, "dropout": 0.1},
+  "conditions": {"bins": 5, "min_composer_hours": 10, "segment_s": 10, "sources": true,
+                 "dropout": {"all": 0.1, "each": 0.15, "segment": 0.1, "source": 0.1}},
+  "augment": {"transpose": 3, "velocity_shift": 2, "stretch": [0.95, 0.975, 1.0, 1.025, 1.05]},
+  "train": {
+    "micro_batch": 8, "grad_accum": 2, "total_tokens": 30000000,
+    "lr": 0.0002, "min_lr_ratio": 0.1, "warmup_steps": 50, "weight_decay": 0.1, "betas": [0.9, 0.95], "grad_clip": 1.0,
+    "eval_every": 100, "eval_windows": 128, "log_every": 25, "save_every_min": 10, "seed": 1, "compile": false
+  }
+}

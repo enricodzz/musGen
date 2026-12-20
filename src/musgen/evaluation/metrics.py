@@ -15,7 +15,7 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from ..training.data import DURATION, IGNORE, PITCH, TIMESHIFT, VELOCITY, BatchMaker, TokenInfo
+from ..training.data import DURATION, IGNORE, PITCH, TIMESHIFT, VELOCITY, BatchMaker, TokenInfo, segment_features
 from .sets import model_excerpts
 
 KIND_NAMES = {TIMESHIFT: "TimeShift", PITCH: "Pitch", VELOCITY: "Velocity", DURATION: "Duration"}
@@ -167,17 +167,27 @@ def fidelity(gen, attribute: str, n_per_level: int, length: int, cfg_scale: floa
              batch_size: int = 64, temperature: float = 1.0, top_p: float = 0.95, seed: int = 0) -> pd.DataFrame:
     """Requested vs. measured level of ``attribute`` ("density" or "dynamics") for every level.
 
-    Use ``length`` = model context minus prefix: the levels were measured on windows of that size.
+    Use ``length`` = model context minus prefix: window-layout levels were measured on windows of
+    that size. Segment-layout models get the level for every segment and are measured per
+    complete segment (one row per segment).
     """
     if attribute not in ("density", "dynamics"):
         raise ValueError("attribute must be 'density' or 'dynamics'")
     n_levels = gen.spec.n_density if attribute == "density" else gen.spec.n_dynamics
+    key = "density" if attribute == "density" else "velocity"
+    to_level = gen.spec.density_level if attribute == "density" else gen.spec.dynamics_level
     rows = []
     for level in range(n_levels):
         excerpts = model_excerpts(gen, n_per_level, length, {attribute: level}, batch_size=batch_size,
                                   temperature=temperature, top_p=top_p, cfg_scale=cfg_scale, seed=seed + level)
         for ids in excerpts:
-            _, density, velocity = gen.info.features(ids)
-            measured = gen.spec.density_level(density) if attribute == "density" else gen.spec.dynamics_level(velocity)
-            rows.append({"Merkmal": attribute, "angefordert": level, "gemessen": measured})
+            if gen.spec.segmented:
+                f = segment_features(ids, gen.info, gen.spec.segment_s)
+                full = f["span"] >= gen.spec.segment_s - 1e-9
+                values = [v for v in f[key][full] if np.isfinite(v)]
+            else:
+                _, density, velocity = gen.info.features(ids)
+                values = [density if attribute == "density" else velocity]
+            for value in values:
+                rows.append({"Merkmal": attribute, "angefordert": level, "gemessen": to_level(value)})
     return pd.DataFrame(rows)

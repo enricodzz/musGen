@@ -90,7 +90,9 @@ def main(argv=None) -> int:
 
     a = sub.add_parser("train", help="train or resume a model (run folder = <runs>/<config name>)")
     a.add_argument("--config", required=True)
-    a.add_argument("--cache", required=True, help="token cache folder, e.g. artifacts/cache/tsd_v1")
+    a.add_argument("--cache", required=True,
+                   help="token cache folder, e.g. artifacts/cache/tsd_v1; for configs with 'data' "
+                        "the folder that holds the caches, e.g. artifacts/cache")
     a.add_argument("--runs", default="artifacts/runs")
     a.add_argument("--max-minutes", type=float, default=None)
     a.add_argument("--device", default=None)
@@ -99,8 +101,9 @@ def main(argv=None) -> int:
     a.add_argument("--checkpoint", required=True)
     a.add_argument("--out", required=True)
     a.add_argument("--composer")
-    a.add_argument("--density", help="0-4 or a level name, e.g. 'hoch'")
-    a.add_argument("--dynamics", help="0-4 or a level name, e.g. 'niedrig'")
+    a.add_argument("--density", help="0-4 or a level name, e.g. 'hoch'; segment models: a comma list is a curve")
+    a.add_argument("--dynamics", help="0-4 or a level name, e.g. 'niedrig'; segment models: a comma list is a curve")
+    a.add_argument("--source", default=None, help="recording style for models with a source token (default MAESTRO)")
     a.add_argument("--seconds", type=float, default=30.0)
     a.add_argument("--temperature", type=float, default=1.0)
     a.add_argument("--top-p", type=float, default=0.95)
@@ -118,8 +121,16 @@ def main(argv=None) -> int:
     if args.cmd == "generate":
         from .inference import Generator
         gen = Generator.load(args.checkpoint)
-        level = lambda v: int(v) if v is not None and v.isdigit() else v  # noqa: E731
+
+        def level(value):
+            if value is None:
+                return None
+            parts = [int(p) if p.strip().isdigit() else p.strip() for p in value.split(",")]
+            return parts if len(parts) > 1 else parts[0]
+
         condition = {"composer": args.composer, "density": level(args.density), "dynamics": level(args.dynamics)}
+        if args.source:
+            condition["source"] = args.source
         tokens, score = gen.piece(condition, seconds=args.seconds, temperature=args.temperature,
                                   top_p=args.top_p, cfg_scale=args.cfg, seed=args.seed)
         score.dump_midi(args.out)

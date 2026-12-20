@@ -10,7 +10,7 @@ später Fließtext.
 | 2 | Tokenisierung prüfen: Pedal, Round-Trip, Token-Cache | fertig |
 | 3 | Training: Baseline (alle Conditions `ANY`) und bedingtes Modell | fertig (`baseline_v1`, `cond_v1`) |
 | 4 | Conditioning auswerten: Treffgenauigkeit, CFG, Hörvergleich | fertig (Notebook 03) |
-| 5 | Experimente: Bewertung mit Kennzahlen, Kontextlänge, mehr Daten, Modellgröße, BPE, Tempo | läuft: Bewertung und Kontext 2048 ausgewertet, PianoCoRe als Zusatzdaten aufbereitet |
+| 5 | Experimente: Bewertung mit Kennzahlen, Kontextlänge, mehr Daten, Modellgröße, BPE, Tempo | läuft: Kontext 2048 ausgewertet, PianoCoRe aufbereitet, Stufe A (`mix_v1`) bereit zum Training |
 | 6 | Fließtext → Condition-Schema | offen |
 
 ## Befunde aus Phase 1–2
@@ -42,6 +42,10 @@ Alle 1.276 MIDI-Dateien wurden lokal gemessen.
 - `baseline_v1`: 19,5 Mio. Parameter, 6 Layer, d=512, Kontext 1024 Tokens (≈ 28 s Musik), 150 Mio. Tokens (≈ 7 Epochen). Alle Conditions stehen auf `ANY`.
 - `cond_v1`: dasselbe Modell mit Conditions, 300 Mio. Tokens.
 - `cond_v1_ctx2048`: wie `cond_v1`, aber mit 2048 Tokens Kontext. Tokens pro Schritt und insgesamt bleiben gleich, damit der Vergleich nur die Kontextlänge misst.
+- `mix_smoke`: Mini-Modell, Funktionstest für gemischte Daten und Vorgaben pro Abschnitt.
+- `mix_v1` (Stufe A): Modell, Kontext und Token-Budget wie `cond_v1_ctx2048`, aber mit Zusatzdaten (15 % MAESTRO, 85 % PianoCoRe),
+  Herkunfts-Token, 36 Komponisten-Klassen und Dichte/Dynamik pro 10-s-Abschnitt. So misst der Vergleich, was Daten und Vorgaben bringen.
+- `mix_v1_ft`: Feintuning von `mix_v1` nur auf MAESTRO, 30 Mio. Tokens mit kleinerer Lernrate (`init_from: "mix_v1"`).
 
 **Gemessen auf einer Colab-T4:** etwa 52.000 Tokens/s. `baseline_v1` brauchte rund 50 Minuten und erreichte einen Val-Loss von 2,10 (ohne Vorgaben).
 Der Val-Loss sank bis zum letzten Schritt, Overfitting trat also nicht auf.
@@ -55,11 +59,26 @@ Das Paket `transformers` wird bewusst nicht verwendet, weil es mit dem `tokenize
 - **Dichte und Dynamik:** je 5 Quantil-Stufen (Noten/s bzw. mittlere Velocity). Gemessen wird am jeweiligen Trainingsfenster, nachdem es augmentiert wurde, damit Label und Musik immer zusammenpassen.
 - **Jedes Merkmal kann `ANY` sein:** Das Condition-Dict `{"composer": "Chopin", "density": "hoch", "dynamics": None}` ist die Schnittstelle, an die später auch ein Text-Parser andockt.
 
+**Sequenz der `mix`-Modelle:** `SOURCE_x COMPOSER_x [BOS] DENSITY_a DYNAMICS_b … TimeShift DENSITY_c DYNAMICS_d …`
+
+- **Vorgaben pro Abschnitt:** Dichte und Dynamik stehen nicht im Präfix, sondern als zwei Steuer-Tokens am Anfang jedes 10-s-Abschnitts,
+  direkt nach dem TimeShift, der in den Abschnitt führt. Sie beschreiben den folgenden Abschnitt. Ein Wert im Condition-Dict gilt für das
+  ganze Stück, eine Liste ergibt einen Verlauf, z. B. `{"dynamics": ["sehr niedrig", "mittel", "sehr hoch"]}`. Die Zeit wird in ganzen
+  Ticks gezählt, so liegen die Grenzen beim Training und beim Generieren an derselben Stelle.
+- **Stufengrenzen** kommen aus den vollständigen Abschnitten der MAESTRO-Fenster, so behalten die Stufen ihre Bedeutung.
+  Sie liegen niedriger als bei `cond_v1`, weil dort jedes Fenster einmal zählt und dichte Passagen damit mehr Gewicht bekommen.
+- **Herkunft** (`source`): MAESTRO, Aria-AMT, Transkun V2, ByteDance oder ATEPP. Beim Generieren steht sie auf MAESTRO.
+- **Komponisten:** alle mit mindestens 10 Stunden in den kombinierten Daten, 36 Klassen plus `OTHER`.
+- Steuer- und Präfix-Tokens sind nie Lernziele. Ältere Checkpoints laufen unverändert weiter.
+
 **Training:**
 
 - **Optimierung:** AdamW mit Warmup und Cosine-Schedule, fp16 auf der T4 bzw. bf16 ab Ampere, Gradient Clipping.
 - **Augmentation auf Token-Ebene:** Transposition ±3 Halbtöne, Velocity ±2 Stufen, Tempo ±5 %.
 - **Condition-Dropout bei `cond_v1`:** 10 % der Fenster sind komplett `ANY` (für CFG), sonst wird jedes Merkmal mit 15 % Wahrscheinlichkeit zu `ANY`.
+  Bei `mix_v1` zusätzlich: jeder einzelne Abschnitt mit 10 %, die Herkunft mit 10 %. Das komplette `ANY` lässt die Herkunft stehen, wie der CFG-Zweig.
+- **Gemischte Daten:** Configs mit `data` ziehen jedes Fenster aus einem der Caches, gewichtet. Das beste Modell wird am MAESTRO-Val-Loss gemessen.
+- **Feintuning:** `init_from` startet mit Gewichten und Vorgaben-Spezifikation eines anderen Laufs, mit frischem Optimizer und Lernraten-Verlauf.
 - **Checkpoints:** `best.pt` bei jeder Verbesserung, `last.pt` alle 10 Minuten und am Ende. Beide werden atomar geschrieben, ein erneuter Start setzt fort.
 
 **Generieren:**
@@ -68,6 +87,7 @@ Das Paket `transformers` wird bewusst nicht verwendet, weil es mit dem `tokenize
 - **Gleitendes Fenster:** Der Condition-Präfix bleibt immer im Kontext.
 - **TSD-Grammatik:** Es entstehen nur gültige Token-Folgen.
 - **Classifier-Free Guidance** (`cfg_scale`) verstärkt die Vorgaben.
+- **Steuer-Tokens** (`mix`-Modelle) fügt der Sampler selbst ein, sobald ein TimeShift einen neuen Abschnitt erreicht; der CFG-Zweig ohne Vorgaben bekommt an derselben Stelle `ANY`.
 - **Stopp:** Die Generierung endet nach der gewünschten Zahl von Sekunden.
 - **Gut abgedeckte Vorgaben klingen am besten:** Komponisten mit viel Trainingsmaterial und häufige Kombinationen, also leise mit wenigen Noten pro Sekunde, laut mit vielen. Je dichter die Musik, desto kürzer sollte das Stück sein: Bei Dichte „sehr niedrig“ reicht der Kontext für etwa 49 s, bei „sehr hoch“ nur für etwa 14 s. Danach vergisst das Modell immer wieder die ältere Hälfte. Beispiele stehen in Notebook 03.
 
@@ -145,10 +165,10 @@ src/musgen/
   tokenization/roundtrip.py   MIDI → Tokens → MIDI mit Fehlermaßen
   tokenization/cache.py       Token-Cache pro Split (uint16-Tokens, Offsets, Noten, Metadaten)
   model/gpt.py           Decoder (RoPE, RMSNorm, SwiGLU) mit KV-Cache
-  model/generate.py      Sampling: Grammatik-Maske, gleitendes Fenster, CFG; Batch-Sampling für Auswerte-Sätze
-  training/conditions.py Condition-Schnittstelle: Dict ↔ Präfix-Tokens, Stufen-Grenzen
-  training/data.py       Trainingsfenster, Augmentation per Lookup-Tabelle, Condition-Labels
-  training/train.py      Trainingsschleife mit Evaluation und Checkpoints
+  model/generate.py      Sampling: Grammatik-Maske, gleitendes Fenster, CFG, Steuer-Tokens pro Abschnitt; Batch-Sampling für Auswerte-Sätze
+  training/conditions.py Condition-Schnittstelle: Dict ↔ Präfix- und Steuer-Tokens, Stufen-Grenzen, Herkunft
+  training/data.py       Trainingsfenster, Augmentation per Lookup-Tabelle, Condition-Labels, Abschnitte, Mischung mehrerer Caches
+  training/train.py      Trainingsschleife mit Evaluation und Checkpoints, gemischte Daten, Feintuning (init_from)
   inference.py           Checkpoint laden, Stück erzeugen, Ergebnis nachmessen
   evaluation/sets.py     gleich lange Ausschnitte: echt (Token-Cache) und erzeugt
   evaluation/metrics.py  Loss nach Token-Art, Notenstatistik, Fréchet-Distanz, Treffsicherheit
@@ -157,7 +177,8 @@ src/musgen/
   plots.py               Lernkurven
   audio.py               MIDI → WAV mit FluidSynth (zum Anhören in Colab)
   cli.py                 Kommandozeile für lokale Läufe
-tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen, Bewertung, PianoCoRe)
+tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen, Bewertung, PianoCoRe,
+                         Vorgaben pro Abschnitt, gemischte Daten, Feintuning)
 ```
 
 ## Lokal
@@ -190,6 +211,11 @@ Die Ergebnisse landen in `artifacts/`. Das Audit dauert etwa 40 s, der Cache etw
 # Funktionstest des Trainings auf der CPU (~6 min) und ein Stück daraus
 .venv\Scripts\python -m musgen.cli train    --config configs/train/smoke.json --cache artifacts/cache/tsd_v1
 .venv\Scripts\python -m musgen.cli generate --checkpoint artifacts/runs/smoke/best.pt --out test.mid --composer chopin --density mittel --seconds 20
+
+# Configs mit gemischten Daten bekommen den Ordner, der beide Caches enthält (~10 min auf der CPU)
+.venv\Scripts\python -m musgen.cli train    --config configs/train/mix_smoke.json --cache artifacts/cache
+# Verlauf: eine Komma-Liste gibt eine Stufe pro 10-s-Abschnitt vor
+.venv\Scripts\python -m musgen.cli generate --checkpoint artifacts/runs/mix_smoke/best.pt --out verlauf.mid --composer chopin --dynamics "sehr niedrig,mittel,sehr hoch" --seconds 30
 ```
 
 Echtes Training gehört auf die GPU in Colab: Lokal schafft die CPU nur rund 2.000 Tokens/s.

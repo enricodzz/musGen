@@ -6,6 +6,12 @@ Run directory::
     last.pt     full state (model, optimizer, scaler, step, spec, tokenizer) for resuming
     best.pt     model only, best validation loss so far (for generation)
     log.csv     one row per evaluation
+
+Data: a config without ``data`` trains on the single cache passed as ``cache``. A config with
+``data`` (a list of ``{"cache": name, "weight": w}``) mixes several caches below the folder passed
+as ``cache``; validation then uses ``validation`` (default: the first cache). ``init_from`` names
+another run in the same runs folder: training starts from its ``best.pt`` weights and condition
+spec (fine-tuning) with a fresh optimizer and schedule.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ import torch.nn.functional as F
 
 from ..model.gpt import GPT, GPTConfig
 from .conditions import ConditionSpec
-from .data import IGNORE, BatchMaker, TokenInfo, build_spec, load_dataset
+from .data import IGNORE, BatchMaker, TokenInfo, build_mixed_spec, build_spec, load_dataset
 
 LOG_FIELDS = ["step", "tokens", "lr", "train_loss", "val_loss_cond", "val_loss_uncond", "minutes"]
 
@@ -57,6 +63,17 @@ def load_tokenizer(cache_dir) -> miditok.MusicTokenizer:
     return getattr(miditok, cfg["tokenizer"])(params=Path(cache_dir) / "tokenizer.json")
 
 
+def data_sources(run_cfg: dict, cache) -> tuple[list[Path], list[float], Path]:
+    """(train cache folders, their weights, validation cache folder) of a run config."""
+    cache = Path(cache)
+    if "data" not in run_cfg:
+        return [cache], [1.0], cache
+    dirs = [cache / entry["cache"] for entry in run_cfg["data"]]
+    weights = [float(entry.get("weight", 1.0)) for entry in run_cfg["data"]]
+    val = cache / run_cfg.get("validation", run_cfg["data"][0]["cache"])
+    return dirs, weights, val
+
+
 def _save(path: Path, payload: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
     torch.save(payload, tmp)
@@ -82,30 +99,52 @@ def evaluate(model, batches, device, amp_dtype) -> float:
     return total / max(count, 1)
 
 
-def train(run_cfg: dict, cache_dir, run_dir, max_minutes: float | None = None, device=None, log=print) -> dict:
-    """Train (or resume) the run described by ``run_cfg``. Returns a short status dict."""
-    cache_dir, run_dir = Path(cache_dir), Path(run_dir)
+def train(run_cfg: dict, cache, run_dir, max_minutes: float | None = None, device=None, log=print) -> dict:
+    """Train (or resume) the run described by ``run_cfg``. Returns a short status dict.
+
+    ``cache``: the token cache folder, or for configs with ``data`` the folder that holds the caches.
+    """
+    run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     t, m, c = run_cfg["train"], run_cfg["model"], run_cfg["conditions"]
     torch.manual_seed(t["seed"])
     ctx = m["context"]
 
-    tokenizer = load_tokenizer(cache_dir)
+    cache_dirs, weights, val_dir = data_sources(run_cfg, cache)
+    tokenizer = load_tokenizer(cache_dirs[0])
+    for other in cache_dirs[1:] + [val_dir]:
+        if load_tokenizer(other).vocab != tokenizer.vocab:
+            raise ValueError(f"{other} uses a different vocabulary than {cache_dirs[0]}")
     info = TokenInfo(tokenizer.vocab)
-    tokenizer_json = (cache_dir / "tokenizer.json").read_text(encoding="utf-8")
+    tokenizer_json = (cache_dirs[0] / "tokenizer.json").read_text(encoding="utf-8")
     last_path, best_path = run_dir / "last.pt", run_dir / "best.pt"
     ckpt = torch.load(last_path, map_location="cpu", weights_only=True) if last_path.exists() else None
+    init = None
+    if ckpt is None and run_cfg.get("init_from"):
+        init_path = run_dir.parent / run_cfg["init_from"] / "best.pt"
+        init = torch.load(init_path, map_location="cpu", weights_only=True)
+        log(f"Starte mit den Gewichten aus {init_path} (Schritt {init['step']})")
     if ckpt is not None:
         spec = ConditionSpec.from_dict(ckpt["spec"])
+    elif init is not None:
+        spec = ConditionSpec.from_dict(init["spec"])
+    elif "data" in run_cfg:
+        log("Bestimme Komponisten-Klassen, Quellen und Quantil-Grenzen pro Abschnitt ...")
+        spec = build_mixed_spec(cache_dirs, info, ctx, c, seed=t["seed"])
     else:
         log("Bestimme Komponisten-Klassen und Quantil-Grenzen für Dichte und Dynamik ...")
-        spec = build_spec(cache_dir, info, ctx, n_bins=c["bins"], top_k=c["top_k_composers"], seed=t["seed"])
+        spec = build_spec(cache_dirs[0], info, ctx, n_bins=c["bins"], top_k=c["top_k_composers"], seed=t["seed"])
     (run_dir / "config.json").write_text(json.dumps(run_cfg, indent=2), encoding="utf-8")
     (run_dir / "conditions.txt").write_text(spec.describe(), encoding="utf-8")
 
     gpt_cfg = GPTConfig(vocab_size=pad_vocab(spec.base_id + spec.n_tokens), **m)
+    if init is not None and init["gpt_cfg"] != gpt_cfg.to_dict():
+        raise ValueError(f"model of init_from differs: {init['gpt_cfg']} vs {gpt_cfg.to_dict()}")
     model = GPT(gpt_cfg).to(device)
+    if init is not None:
+        model.load_state_dict(init["model"])
+        del init
     optimizer = torch.optim.AdamW(model.optimizer_groups(t["weight_decay"]), lr=t["lr"],
                                   betas=tuple(t["betas"]), fused=device.type == "cuda")
     amp_dtype = autocast_dtype(device)
@@ -120,9 +159,9 @@ def train(run_cfg: dict, cache_dir, run_dir, max_minutes: float | None = None, d
         del ckpt
     rng = np.random.default_rng([t["seed"], step])  # fresh, reproducible stream after every resume
 
-    train_maker = BatchMaker(load_dataset(cache_dir, "train", info, spec, ctx), spec, ctx,
-                             run_cfg.get("augment"), c["dropout"])
-    val_maker = BatchMaker(load_dataset(cache_dir, "validation", info, spec, ctx), spec, ctx)
+    train_maker = BatchMaker([load_dataset(d, "train", info, spec, ctx) for d in cache_dirs], spec, ctx,
+                             run_cfg.get("augment"), c["dropout"], weights=weights)
+    val_maker = BatchMaker(load_dataset(val_dir, "validation", info, spec, ctx), spec, ctx)
     val_cond = _batches(*val_maker.make(t["eval_windows"], np.random.default_rng(1234), train=False), t["micro_batch"])
     val_uncond = _batches(*val_maker.make(t["eval_windows"], np.random.default_rng(1234), train=False,
                                           conditioned=False), t["micro_batch"])
