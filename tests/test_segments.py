@@ -271,3 +271,59 @@ def test_train_mixed_finetune_generate_and_evaluate(two_caches, tmp_path):
     assert len(excerpts) == 3 and all(0 < len(e) <= 60 for e in excerpts)
     table = fidelity(gen, "dynamics", n_per_level=2, length=100, cfg_scale=1.5)
     assert set(table.columns) == {"Merkmal", "angefordert", "gemessen"} and len(table) > 0
+
+
+def test_music_primer_gets_its_controls_like_training(info, tsd_config_path):
+    spec = seg_spec(info, segment_s=2.0)
+    grammar = TSDGrammar(info, 512)
+    tok = build_tokenizer(load_config(tsd_config_path))
+    prompt = encode(tok, make_score(random_notes(np.random.default_rng(1), seconds=7.0)))
+    condition = {"density": ["niedrig", "mittel", "hoch"], "dynamics": "mittel"}
+    kwargs = {"controls": lambda k: spec.controls(condition, k), "uncond_controls": lambda k: spec.control_ids(),
+              "segment_ticks": info.segment_ticks(2.0), "ticks_per_token": info.timeshift_ticks.tolist()}
+    model = Recorder(512, context=4096)
+    out = generate(model, spec.encode(condition), 200, primer=[info.bos_id] + prompt, grammar=grammar,
+                   cfg_scale=1.5, uncond=spec.any_prefix(), seed=0, **kwargs)
+    start = spec.prefix_len + 1  # after prefix and BOS
+    cond_row = model.fed[0].tolist()
+    assert check_controls(cond_row, start, spec, info, condition) >= 5  # the prompt spans 4 segments
+    check_controls(model.fed[1].tolist(), start, spec, info, condition, any_controls=True)
+    assert [t for t in cond_row[start:] if t < info.size] == prompt + out
+
+    batch_model = Recorder(512, context=1200)
+    rows = generate_batch(batch_model, [spec.encode(condition)] * 2, 100, grammar, primer=[info.bos_id] + prompt,
+                          seed=1, **kwargs)
+    for r in range(2):
+        fed = batch_model.fed[r].tolist()
+        check_controls(fed, start, spec, info, condition)
+        fed_music = [t for t in fed[start:] if t < info.size]  # the last sampled token is never fed
+        assert fed_music[:len(prompt) + len(rows[r]) - 1] == prompt + rows[r][:-1]
+
+
+def test_window_after_a_cut_looks_like_a_training_window(info):
+    spec = seg_spec(info, segment_s=1.0)
+    grammar = TSDGrammar(info, 512)
+    condition = {"density": "mittel", "dynamics": "hoch"}  # constant, so every segment has the same controls
+    kwargs = {"controls": lambda k: spec.controls(condition, k), "uncond_controls": lambda k: spec.control_ids(),
+              "segment_ticks": info.segment_ticks(1.0), "ticks_per_token": info.timeshift_ticks.tolist()}
+    model = Recorder(512, context=150)
+    out = generate(model, spec.encode(condition), 600, primer=[info.bos_id], grammar=grammar, seed=2, **kwargs)
+    window = model.fed[0].tolist()  # everything fed since the last prefill (= the last cut)
+    P = spec.prefix_len
+    assert window[:P] == spec.encode(condition) and len(window) <= 150
+    assert info.kind[window[P + 2]] == TIMESHIFT  # the window opens with controls, then a TimeShift
+    check_controls(window, P, spec, info, condition)  # segments counted from the window start
+    music = [t for t in window[P:] if t < info.size]
+    assert len(music) < len(out) and music == out[-len(music):]
+
+
+def test_layout_uses_the_piece_segment_of_each_window_segment():
+    from musgen.model.generate import _layout
+
+    music = [7, 7, 7, 7]  # each "token" moves 60 ticks; the window starts at tick 230 of the piece
+    after = [230 + 60 * (i + 1) for i in range(len(music))]
+    cols, segment = _layout([], music, after, 0, 230, 100, lambda k: [1000 + k], lambda k: [2000 + k])
+    # window segment 0 covers ticks 230-330 (middle 280: piece segment 2), segment 1 -> 3, segment 2 -> 4
+    assert cols == [(1002, 2002), (7, 7), (7, 7), (1003, 2003), (7, 7), (7, 7), (1004, 2004)] and segment == 2
+    cols, _ = _layout([5], music, [60 * (i + 1) for i in range(4)], 0, 0, 100, lambda k: [1000 + k], lambda k: [9])
+    assert cols == [(5, 5), (1000, 9), (7, 7), (7, 7), (1001, 9), (7, 7), (7, 7), (1002, 9)]  # origin 0: segment k

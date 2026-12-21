@@ -35,6 +35,7 @@ Alle 1.276 MIDI-Dateien wurden lokal gemessen.
 | `02_training.ipynb` | Training starten oder fortsetzen, Lernkurven, erste Hörproben | T4-GPU |
 | `03_generieren.ipynb` | Stücke mit Vorgaben erzeugen, Komponisten-Vergleich, Test der Treffgenauigkeit | GPU oder CPU |
 | `04_bewerten.ipynb` | Modelle mit Kennzahlen und festen Hörproben vergleichen | T4-GPU empfohlen |
+| `05_hoertest.ipynb` | Blinder Hörtest: 24 Proben pro Modell bewerten, Auswertung nach Modell und Einstellung | T4-GPU empfohlen |
 
 **Configs** in `configs/train/`:
 
@@ -88,6 +89,12 @@ Das Paket `transformers` wird bewusst nicht verwendet, weil es mit dem `tokenize
 - **TSD-Grammatik:** Es entstehen nur gültige Token-Folgen.
 - **Classifier-Free Guidance** (`cfg_scale`) verstärkt die Vorgaben.
 - **Steuer-Tokens** (`mix`-Modelle) fügt der Sampler selbst ein, sobald ein TimeShift einen neuen Abschnitt erreicht; der CFG-Zweig ohne Vorgaben bekommt an derselben Stelle `ANY`.
+  Ist der Kontext voll, baut der Sampler das gekürzte Fenster wie ein Trainingsfenster neu auf: Steuer-Tokens am Fensteranfang und
+  Abschnitte ab dort gezählt, jeweils mit den Vorgaben des Stück-Abschnitts, in dem die Mitte liegt.
+- **Prompt:** `Generator.piece(..., prompt=tokens)` setzt einen vorgegebenen Anfang fort, z. B. die ersten 10 s eines echten Stücks.
+  Bei den `mix`-Modellen bekommt der Prompt seine Steuer-Tokens an denselben Stellen wie im Training.
+- **Pausen-Grenze:** `max_silence=3.0` verbietet TimeShifts, nach denen länger als 3 s kein Ton mehr klingt (auch vor dem ersten Ton).
+  In MAESTRO sind 99,9 % aller Pausen kürzer als 3,8 s.
 - **Stopp:** Die Generierung endet nach der gewünschten Zahl von Sekunden.
 - **Gut abgedeckte Vorgaben klingen am besten:** Komponisten mit viel Trainingsmaterial und häufige Kombinationen, also leise mit wenigen Noten pro Sekunde, laut mit vielen. Je dichter die Musik, desto kürzer sollte das Stück sein: Bei Dichte „sehr niedrig“ reicht der Kontext für etwa 49 s, bei „sehr hoch“ nur für etwa 14 s. Danach vergisst das Modell immer wieder die ältere Hälfte. Beispiele stehen in Notebook 03.
 
@@ -97,7 +104,7 @@ Notebook 04 vergleicht beliebig viele fertige Läufe. Echte und erzeugte Ausschn
 Die echten stammen aus dem Test-Split.
 
 - **Loss nach Token-Art:** TimeShift, Pitch, Velocity und Duration getrennt, jeweils mit und ohne Vorgaben.
-- **Notenstatistik:** 11 Merkmale, z. B. Dichte, Tonumfang, Tonklassen-Entropie, gleichzeitig klingende Töne und Notendauer. Für jedes Merkmal wird gemessen, wie stark sich die Verteilungen von echter und erzeugter Musik überlappen.
+- **Notenstatistik:** 12 Merkmale, z. B. Dichte, Tonumfang, Tonklassen-Entropie, gleichzeitig klingende Töne, Notendauer und längste Pause. Für jedes Merkmal wird gemessen, wie stark sich die Verteilungen von echter und erzeugter Musik überlappen.
 - **Fréchet Music Distance** mit CLaMP-2-Embeddings, die Standard-Kennzahl der Literatur. Das Paket braucht `transformers` und läuft deshalb in einer eigenen Umgebung.
 - **Komponisten-Treue:** Ein linearer Klassifikator auf den inneren Zuständen von `baseline_v1` prüft, ob ein erzeugtes „Chopin“-Stück als Chopin erkannt wird. Seine Trefferquote auf echter Musik ist die Obergrenze.
 - **Treffsicherheit** bei Dichte und Dynamik sowie **feste Hörproben** mit gleichem Seed für alle Modelle.
@@ -110,6 +117,28 @@ Die Tabellen landen mit Zeitstempel in `MyDrive/musGen/runs/bewertung/`.
 - **Dafür folgt ctx2048 den Vorgaben schlechter:** Dichte und Dynamik genau getroffen in 45–47 % statt 62–77 %, Komponisten seltener erkannt. Ein Mittelwert über eine Minute sagt wenig über die einzelne Stelle; Vorgaben pro Abschnitt sollen das beheben.
 - **Komponisten-Vorgaben wirken:** Erzeugte Stücke werden oft häufiger erkannt als echte. Ausnahme ist Mozart mit nur 3,9 Trainingsstunden.
 - **Allen Modellen fehlen die Extreme:** zu kurze Noten, weniger gleichzeitig klingende Töne, kleinerer Tonumfang. Ein Grund ist wahrscheinlich top-p 0,95, das die seltensten Tokens abschneidet.
+
+**Stufe A** (mix_v1, mix_v1_ft):
+
+- **Bester Loss:** 1,98 auf vollen Fenstern gegen 2,03 bei ctx2048, mit und ohne Vorgaben gleich viel besser. Der Gewinn kommt also aus den Daten.
+  Das Feintuning auf MAESTRO bringt nur noch 0,007.
+- **Vorgaben pro Abschnitt wirken am besten:** Dichte 73–76 % und Dynamik 84–86 % genau getroffen, fast immer höchstens eine Stufe daneben.
+- **Aber die Musik klingt schlechter:** noch kürzere Noten (Median 0,21–0,23 s, echt 0,32 s), weniger gleichzeitig klingende Töne (3,3–3,5 statt 5,7),
+  FMD 66–76 gegen 58 bei cond_v1, Komponisten seltener erkannt. Beim Hören „mau“ bis „wirr“, teils mit langen Pausen.
+- **An den Daten liegt es nicht:** Die PianoCoRe-Transkriptionen haben eher längere Noten als MAESTRO und lange Pausen mitten im Stück
+  nicht häufiger. Viele beginnen aber mit Stille (ByteDance: 58 % mit mindestens 2 s). Verdacht für die kurzen Noten: das Sampling.
+  Das prüft Notebook 05.
+
+## Hörtest (Notebook 05)
+
+Kennzahlen sagen nicht, ob Musik gefällt. Notebook 05 erzeugt pro Modell 24 Stücke in drei Einstellungen (Temperatur 1,0; Temperatur 0,85;
+Fortsetzung eines 10-s-Anfangs aus dem MAESTRO-Test) und spielt sie blind und gemischt vor. Bewertet wird von 1 bis 5 per Knopf, jede
+Bewertung wird sofort in `MyDrive/musGen/hoertest/<TEST>/` gespeichert, unterbrechen geht jederzeit. Die Auswertung zeigt die Mittel pro
+Modell und Einstellung, die Favoriten und welche Merkmale der Musik mit den Bewertungen zusammenhängen.
+
+- **Klang:** Klavier aus MuseScore General (MIT-Lizenz, SHA-256-geprüft) statt des dünnen General-MIDI-Klaviers, wenn FluidSynth es abspielen kann.
+- **Fair:** alle Proben gleich laut, die Stille vor dem ersten Ton abgeschnitten, lange Pausen begrenzt (`MAX_PAUSE`).
+- **Ohne Hören:** Notenstatistik pro Modell für top-p 0,95 und 1,0 sowie Temperatur 0,85, ohne Pausen-Grenze.
 
 ## Zusatzdaten: PianoCoRe (Phase 5)
 
@@ -156,6 +185,7 @@ notebooks/01_daten_und_tokenizer.ipynb   Colab: Phase 1–2 komplett
 notebooks/02_training.ipynb              Colab: Training (GPU)
 notebooks/03_generieren.ipynb            Colab: Generieren mit Vorgaben
 notebooks/04_bewerten.ipynb              Colab: Modelle mit Kennzahlen vergleichen
+notebooks/05_hoertest.ipynb              Colab: blinder Hörtest mit Bewertung 1-5
 src/musgen/
   data/maestro.py        Download + SHA256, MIDI-Extraktion (auch aus dem 101-GB-Archiv), Metadaten, Komponisten-Klassen
   data/midi.py           Laden mit symusic, Pedal einrechnen, auf 120 BPM vereinheitlichen, Notenarrays, Ausschnitte
@@ -174,8 +204,9 @@ src/musgen/
   evaluation/metrics.py  Loss nach Token-Art, Notenstatistik, Fréchet-Distanz, Treffsicherheit
   evaluation/probe.py    Komponisten-Klassifikator auf den inneren Zuständen eines Modells
   evaluation/clamp2_embed.py   CLaMP-2-Embeddings für FMD (läuft in eigener Umgebung)
+  evaluation/listening.py  Hörtest: Plan, Prompts, Proben, Bewertungen, Auswertung
   plots.py               Lernkurven
-  audio.py               MIDI → WAV mit FluidSynth (zum Anhören in Colab)
+  audio.py               MIDI → WAV/MP3 mit FluidSynth, besserer Soundfont, gleiche Lautheit
   cli.py                 Kommandozeile für lokale Läufe
 tests/                   pytest (Pedal, Tokenizer, Modell, KV-Cache, Grammatik, Batches, Training mit Fortsetzen, Bewertung, PianoCoRe,
                          Vorgaben pro Abschnitt, gemischte Daten, Feintuning)
@@ -230,6 +261,7 @@ Echtes Training gehört auf die GPU in Colab: Lokal schafft die CPU nur rund 2.0
 | 02 · Training (T4-GPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/02_training.ipynb) |
 | 03 · Generieren (GPU oder CPU) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/03_generieren.ipynb) |
 | 04 · Bewerten (T4-GPU empfohlen) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/04_bewerten.ipynb) |
+| 05 · Hörtest (T4-GPU empfohlen) | [![In Colab öffnen](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/enricodzz/musGen/blob/main/notebooks/05_hoertest.ipynb) |
 
 Für Notebook 01 reicht die CPU-Laufzeit, so bleibt das GPU-Kontingent fürs Training.
 Notebook 02 speichert Checkpoints in `MyDrive/musGen/runs/<name>/` und setzt nach einem Abbruch dort fort.

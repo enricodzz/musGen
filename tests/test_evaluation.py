@@ -104,6 +104,7 @@ def test_features_of_a_known_excerpt(tok):
     assert f["pitch_range"] == 12 and f["pitch_mean"] == pytest.approx(65.0)
     assert f["polyphony"] == pytest.approx((2 + 2 + 1 + 1) / 4)
     assert f["duration_median"] == pytest.approx(0.5)
+    assert f["pause_max"] == pytest.approx(0.25)  # the note at 1.0 s ends at 1.25 s, the next starts at 1.5 s
     assert f["velocity_std"] == 0 and abs(f["velocity_mean"] - 64) <= 4
     assert np.isnan(excerpt_features([], info)["density"])
     table = feature_table([encode(tok, make_score(notes))] * 3, info)

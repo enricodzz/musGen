@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from symusic import Score
 
-from .model.generate import TSDGrammar, generate
+from .model.generate import SilenceLimit, TSDGrammar, generate
 from .model.gpt import GPT, GPTConfig
 from .training.conditions import ConditionSpec
 from .training.data import TIMESHIFT, TokenInfo, segment_features
@@ -60,24 +60,36 @@ class Generator:
                 "segment_ticks": self.info.segment_ticks(self.spec.segment_s),
                 "ticks_per_token": self.info.timeshift_ticks.tolist()}
 
+    def silence_limit(self, max_seconds: float | None) -> SilenceLimit | None:
+        """Sampler option that keeps silences (no note sounding) below ``max_seconds``; None = off."""
+        if max_seconds is None:
+            return None
+        return SilenceLimit(self.info, max_seconds, self.model.cfg.vocab_size, next(self.model.parameters()).device)
+
     def piece(self, condition: dict | None = None, seconds: float = 30.0, temperature: float = 1.0,
               top_p: float = 0.95, cfg_scale: float = 1.0, seed: int | None = None,
-              max_tokens: int | None = None) -> tuple[list[int], Score]:
+              max_tokens: int | None = None, prompt: list[int] | None = None,
+              max_silence: float | None = None) -> tuple[list[int], Score]:
         """Generate a piece from the beginning (BOS) and stop after about ``seconds``.
 
         Segment-layout models accept a list of levels for density and dynamics, one per segment
         of ``spec.segment_s`` seconds, e.g. ``{"dynamics": ["sehr niedrig", "mittel", "sehr hoch"]}``.
+        ``prompt``: music tokens the piece opens with (e.g. the start of a real piece); the model
+        continues them for ``seconds``, and the returned tokens and score include the prompt.
+        ``max_silence``: longest stretch in seconds without a sounding note (None = no limit).
         """
         cond = self.spec.encode(condition)
+        prompt = [int(t) for t in (prompt or [])]
         tokens = generate(
-            self.model, cond, max_new_tokens=max_tokens or int(seconds * 80) + 200, primer=[self.info.bos_id],
+            self.model, cond, max_new_tokens=max_tokens or int(seconds * 80) + 200, primer=[self.info.bos_id] + prompt,
             grammar=self.grammar, temperature=temperature, top_p=top_p, cfg_scale=cfg_scale,
             uncond=self.spec.any_prefix(), eos_id=self.info.eos_id, seed=seed,
             timeshift_ids=set(np.flatnonzero(self.info.kind == TIMESHIFT).tolist()),
             stop_seconds=seconds, seconds_per_token=(self.info.ticks * (self.info.kind == TIMESHIFT)
                                                      * self.info.sec_per_tick).tolist(),
-            **self.control_kwargs(condition),
+            silence=self.silence_limit(max_silence), **self.control_kwargs(condition),
         )
+        tokens = prompt + tokens
         return tokens, self.to_score(tokens)
 
     def to_score(self, tokens: list[int]) -> Score:

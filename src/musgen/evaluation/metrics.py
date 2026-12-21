@@ -32,6 +32,7 @@ FEATURES = {
     "ioi_mean": "Abstand der Anschläge (s)",
     "chord_share": "Anteil Akkord-Anschläge",
     "duration_median": "Notendauer (Median, s)",
+    "pause_max": "Längste Pause (s)",
 }
 
 
@@ -77,6 +78,24 @@ def note_arrays(ids, info: TokenInfo):
     return ticks[p], info.pitch[ids[p]], info.velocity[ids[p + 1]], info.ticks[ids[p + 2]]
 
 
+def silences(onset_ticks: np.ndarray, duration_ticks: np.ndarray) -> np.ndarray:
+    """Lengths in ticks of the stretches with no note sounding between the first onset and the
+    end of the last note (durations include the sustain pedal)."""
+    if len(onset_ticks) < 2:
+        return np.zeros(0, np.int64)
+    order = np.argsort(onset_ticks, kind="stable")
+    on = onset_ticks[order]
+    end = np.maximum.accumulate((onset_ticks + duration_ticks)[order])
+    gaps = on[1:] - end[:-1]
+    return gaps[gaps > 0]
+
+
+def lead_in(ids, info: TokenInfo) -> float:
+    """Seconds before the first note (time shifts at the start of a sequence)."""
+    onset_ticks = note_arrays(ids, info)[0]
+    return float(onset_ticks[0] * info.sec_per_tick) if len(onset_ticks) else float("nan")
+
+
 def excerpt_features(ids, info: TokenInfo) -> dict[str, float]:
     """Note statistics of one excerpt (NaN if it has fewer than two notes)."""
     onset_ticks, pitch, velocity, duration_ticks = note_arrays(ids, info)
@@ -90,6 +109,7 @@ def excerpt_features(ids, info: TokenInfo) -> dict[str, float]:
     classes = np.bincount(pitch % 12, minlength=12) / n
     classes = classes[classes > 0]
     order = np.lexsort((pitch, onset_ticks))
+    gaps = silences(onset_ticks, duration_ticks)
     return {
         "density": n / max((onset_ticks[-1] - onset_ticks[0]) * sec, 1.0),
         "velocity_mean": float(velocity.mean()),
@@ -102,6 +122,7 @@ def excerpt_features(ids, info: TokenInfo) -> dict[str, float]:
         "ioi_mean": float(np.diff(onsets).mean() * sec) if len(onsets) > 1 else float("nan"),
         "chord_share": float((counts > 1).mean()),
         "duration_median": float(np.median(duration_ticks) * sec),
+        "pause_max": float(gaps.max() * sec) if len(gaps) else 0.0,
     }
 
 

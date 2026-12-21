@@ -7,8 +7,14 @@ training windows do.
 Segment conditions: with ``controls`` (a function segment -> control token ids) the sampler opens
 segment 0 with its controls and inserts the controls of segment k right after the sampled
 TimeShift that reaches k * ``segment_ticks``, exactly where training puts them. Time is counted in
-integer ticks. The unconditional CFG branch gets ``uncond_controls`` at the same positions.
+integer ticks. The unconditional CFG branch gets ``uncond_controls`` at the same positions. A
+primer with music (e.g. the opening of a real piece) gets its controls the same way. When
+``generate`` cuts the context, it rebuilds the window like a training window: segments count
+from the window start, each opened by the controls of the piece segment its middle falls in.
 Control tokens are never sampled and are not part of the returned music tokens.
+
+``SilenceLimit`` optionally forbids TimeShifts that would leave too long a stretch without any
+sounding note.
 """
 
 from __future__ import annotations
@@ -49,6 +55,85 @@ class TSDGrammar:
 
     def state_after(self, token: int) -> int:
         return self.kind[token] if token < len(self.kind) else START
+
+
+class SilenceLimit:
+    """Forbids TimeShifts that would leave more than ``max_seconds`` with no note sounding.
+
+    A note sounds from its onset for its duration (the sustain pedal is baked into the durations).
+    A TimeShift may reach at most ``end of the last sounding note + max_seconds``; with every
+    TimeShift forbidden the next token is a note (or EOS). The silence before the first note
+    counts as well.
+    """
+
+    def __init__(self, info: TokenInfo, max_seconds: float, model_vocab: int, device="cpu"):
+        ts = np.zeros(model_vocab, np.int64)
+        ts[: info.size] = info.timeshift_ticks
+        self.ts = torch.from_numpy(ts).to(device)
+        self.is_ts = self.ts > 0
+        self.max_ticks = int(round(max_seconds / info.sec_per_tick))
+        self.kind, self.ticks, self.size = info.kind.tolist(), info.ticks.tolist(), info.size
+
+    @staticmethod
+    def start() -> list[int]:
+        return [0, 0, 0]  # now, onset of the note being written, end of the last sounding note
+
+    def update(self, state: list[int], token: int) -> None:
+        if token >= self.size:
+            return
+        kind = self.kind[token]
+        if kind == TIMESHIFT:
+            state[0] += self.ticks[token]
+        elif kind == PITCH:
+            state[1] = state[0]
+        elif kind == DURATION:
+            state[2] = max(state[2], state[1] + self.ticks[token])
+
+    def forbidden(self, state: list[int]) -> torch.Tensor:
+        return self.is_ts & (self.ts > state[2] + self.max_ticks - state[0])
+
+
+def _head_length(primer: list[int], kinds) -> int:
+    """Leading special tokens (BOS) of a primer; segment 0 opens after them. Without a grammar
+    the whole primer counts as head (no music in it)."""
+    if kinds is None:
+        return len(primer)
+    n = 0
+    while n < len(primer) and kinds[primer[n]] == START:
+        n += 1
+    return n
+
+
+def _layout(lead, music, after, start, origin, segment_ticks, controls, uncond_controls):
+    """(cond, uncond) columns of a window over ``music[start:]``, laid out like a training window.
+
+    ``after[i]`` is the time in ticks after ``music[i]`` since the piece start. The window's
+    segments count from ``origin``, the time before ``music[start]``. Window segment j is opened
+    by the controls of the piece segment that holds its middle (segment j itself when origin is 0).
+    Returns the columns and the window segment of the last token.
+    """
+    def opening(j):
+        k = (origin + j * segment_ticks + segment_ticks // 2) // segment_ticks
+        return list(zip(controls(k), uncond_controls(k)))
+
+    cols = [(t, t) for t in lead] + opening(0)
+    segment = 0
+    for i in range(start, len(music)):
+        cols.append((music[i], music[i]))
+        j = (after[i] - origin) // segment_ticks
+        if j > segment:
+            segment = j
+            cols += opening(j)
+    return cols, segment
+
+
+def _timeline(music, ticks_per_token) -> list[int]:
+    """Time in ticks after every token since the start."""
+    after, t = [], 0
+    for token in music:
+        t += int(ticks_per_token[token]) if token < len(ticks_per_token) else 0
+        after.append(t)
+    return after
 
 
 def _sample(logits: torch.Tensor, temperature: float, top_p: float, generator) -> int:
@@ -148,10 +233,13 @@ def _generate_batch_segments(model, conds, n_tokens, grammar, temperature, top_p
     use_cfg = cfg_scale != 1.0
     uncond_controls = uncond_controls or controls
     ticks = list(ticks_per_token)
-    first_c, first_u = list(controls(0)), list(uncond_controls(0))
-    rows = [list(c) + primer + first_c for c in conds]
+    head = _head_length(primer, grammar.kind)
+    music = primer[head:]
+    after = _timeline(music, ticks)
+    cols, primer_segment = _layout(primer[:head], music, after, 0, 0, segment_ticks, controls, uncond_controls)
+    rows = [list(c) + [col[0] for col in cols] for c in conds]
     if use_cfg:
-        rows += [list(uncond) + primer + first_u] * B
+        rows += [list(uncond) + [col[1] for col in cols]] * B
     budget = model.cfg.context - len(rows[0])
     if budget <= 0:
         raise ValueError("prefix, primer and controls do not fit into the context")
@@ -163,7 +251,7 @@ def _generate_batch_segments(model, conds, n_tokens, grammar, temperature, top_p
 
     out = [[] for _ in range(B)]
     pending = [[] for _ in range(B)]  # (cond, uncond) control tokens still to feed
-    elapsed, segment = [0] * B, [0] * B
+    elapsed, segment = [after[-1] if after else 0] * B, [primer_segment] * B
     logits, cache = model(torch.tensor(rows, device=device), use_cache=True)
     logits = logits[:, -1].float()
     for step in range(budget):
@@ -201,15 +289,17 @@ def generate(model, cond: list[int], max_new_tokens: int, primer: list[int] | No
              stop_seconds: float | None = None, seconds_per_token: list[float] | None = None,
              controls: Callable[[int], list[int]] | None = None,
              uncond_controls: Callable[[int], list[int]] | None = None,
-             segment_ticks: int | None = None, ticks_per_token=None) -> list[int]:
+             segment_ticks: int | None = None, ticks_per_token=None,
+             silence: SilenceLimit | None = None) -> list[int]:
     """Sample music tokens after the condition prefix ``cond`` (and an optional ``primer``,
-    e.g. ``[BOS]`` to start a piece or the tokens of an existing excerpt).
+    e.g. ``[BOS]`` to start a piece, followed by the tokens of an existing opening).
 
     With ``cfg_scale != 1`` the logits are ``uncond + cfg_scale * (cond - uncond)``, where the
     unconditional branch uses the prefix ``uncond`` (same length as ``cond``, usually all ANY).
     With ``stop_seconds`` (and ``seconds_per_token``) sampling stops before the first time
-    shift that would move past that point in time. With ``controls`` the segment controls are
-    inserted (see the module docstring); the returned tokens are music only.
+    shift that would move past that point in time (counted after the primer). With ``controls``
+    the segment controls are inserted (see the module docstring); the returned tokens are music
+    only. ``silence`` limits stretches without a sounding note.
     """
     model.eval()
     device = next(model.parameters()).device
@@ -217,13 +307,15 @@ def generate(model, cond: list[int], max_new_tokens: int, primer: list[int] | No
     use_cfg = cfg_scale != 1.0
     if use_cfg and (uncond is None or len(uncond) != len(cond)):
         raise ValueError("classifier-free guidance needs an unconditional prefix of the same length")
+    if controls is not None:
+        return _generate_segments(model, cond, max_new_tokens, list(primer or []), grammar, temperature, top_p,
+                                  cfg_scale, uncond, eos_id, keep, seed, stop_seconds, seconds_per_token,
+                                  controls, uncond_controls or controls, segment_ticks, ticks_per_token, silence)
     heads = [list(cond)] + ([list(uncond)] if use_cfg else [])
     P = len(cond)
     keep = keep or (ctx - P) // 2
     generator = _generator(device, seed)
-    uncond_controls = uncond_controls or controls
 
-    # every context position holds one token per branch: the same music, different controls
     def prefill(window):
         seq = torch.tensor([h + [col[i] for col in window] for i, h in enumerate(heads)], device=device)
         logits, cache = model(seq, use_cache=True)
@@ -237,13 +329,12 @@ def generate(model, cond: list[int], max_new_tokens: int, primer: list[int] | No
         return window
 
     music = [(t, t) for t in (primer or [])]
-    if controls is not None:
-        music += list(zip(controls(0), uncond_controls(0)))
     logits, cache, length = prefill(music if P + len(music) <= ctx else cut(music))
     primer_last = (primer or [None])[-1]
     state = grammar.state_after(primer_last) if (grammar and primer_last is not None) else START
+    quiet = _silence_state(silence, primer)
     out = []
-    elapsed, ticks, segment = 0.0, 0, 0
+    elapsed = 0.0
 
     def feed(tok_c, tok_u):
         nonlocal logits, cache, length
@@ -260,6 +351,8 @@ def generate(model, cond: list[int], max_new_tokens: int, primer: list[int] | No
         mixed = logits[1] + cfg_scale * (logits[0] - logits[1]) if use_cfg else logits[0]
         if grammar is not None:
             mixed = mixed.masked_fill(~grammar.allowed[state], float("-inf"))
+        if silence is not None:
+            mixed = mixed.masked_fill(silence.forbidden(quiet), float("-inf"))
         token = _sample(mixed, temperature, top_p, generator)
         if eos_id is not None and token == eos_id:
             break
@@ -270,11 +363,102 @@ def generate(model, cond: list[int], max_new_tokens: int, primer: list[int] | No
         out.append(token)
         if grammar is not None:
             state = grammar.state_after(token)
+        if silence is not None:
+            silence.update(quiet, token)
         feed(token, token)
-        if controls is not None and token < len(ticks_per_token):
-            ticks += int(ticks_per_token[token])
-            if ticks // segment_ticks > segment:
-                segment = ticks // segment_ticks
-                for tok_c, tok_u in zip(controls(segment), uncond_controls(segment)):
-                    feed(tok_c, tok_u)
+    return out
+
+
+def _silence_state(silence: SilenceLimit | None, primer) -> list[int] | None:
+    if silence is None:
+        return None
+    state = silence.start()
+    for token in primer or []:
+        silence.update(state, token)
+    return state
+
+
+def _generate_segments(model, cond, max_new_tokens, primer, grammar, temperature, top_p, cfg_scale, uncond,
+                       eos_id, keep, seed, stop_seconds, seconds_per_token, controls, uncond_controls,
+                       segment_ticks, ticks_per_token, silence):
+    """``generate`` for the segment layout.
+
+    The music (primer music and sampled tokens) is kept apart from the control tokens. Until the
+    context is full the window holds the whole piece with its segments counted from the start.
+    A cut keeps about the last ``keep`` music tokens from a TimeShift on and rebuilds the window
+    like a training window (see :func:`_layout`).
+    """
+    device = next(model.parameters()).device
+    ctx = model.cfg.context
+    use_cfg = cfg_scale != 1.0
+    heads = [list(cond)] + ([list(uncond)] if use_cfg else [])
+    P = len(cond)
+    keep = keep or (ctx - P) // 2
+    generator = _generator(device, seed)
+    ticks = list(ticks_per_token)
+    head = _head_length(primer, grammar.kind if grammar is not None else None)
+    lead, music = primer[:head], primer[head:]
+    after = _timeline(music, ticks)
+
+    def prefill(window):
+        seq = torch.tensor([h + [col[i] for col in window] for i, h in enumerate(heads)], device=device)
+        logits, cache = model(seq, use_cache=True)
+        return logits[:, -1].float(), cache, P + len(window)
+
+    def window_from(start):
+        """Window over music[start:] (start >= 1) from the next TimeShift on, moved further until it fits."""
+        while True:
+            while start < len(music) and ticks[music[start]] == 0:
+                start += 1
+            origin = after[start - 1]
+            cols, segment = _layout([], music, after, start, origin, segment_ticks, controls, uncond_controls)
+            if P + len(cols) < ctx or start >= len(music):
+                return origin, cols, segment
+            start += P + len(cols) - ctx + 1
+
+    origin = 0
+    cols, segment = _layout(lead, music, after, 0, 0, segment_ticks, controls, uncond_controls)
+    if P + len(cols) > ctx:
+        origin, cols, segment = window_from(max(1, len(music) - keep))
+    logits, cache, length = prefill(cols)
+    state = grammar.state_after(primer[-1]) if (grammar and primer) else START
+    quiet = _silence_state(silence, primer)
+    out = []
+    elapsed = 0.0
+
+    for _ in range(max_new_tokens):
+        mixed = logits[1] + cfg_scale * (logits[0] - logits[1]) if use_cfg else logits[0]
+        if grammar is not None:
+            mixed = mixed.masked_fill(~grammar.allowed[state], float("-inf"))
+        if silence is not None:
+            mixed = mixed.masked_fill(silence.forbidden(quiet), float("-inf"))
+        token = _sample(mixed, temperature, top_p, generator)
+        if eos_id is not None and token == eos_id:
+            break
+        if seconds_per_token is not None and token < len(seconds_per_token):
+            elapsed += seconds_per_token[token]
+            if stop_seconds is not None and elapsed >= stop_seconds:
+                break
+        out.append(token)
+        if grammar is not None:
+            state = grammar.state_after(token)
+        if silence is not None:
+            silence.update(quiet, token)
+        music.append(token)
+        after.append((after[-1] if after else 0) + (ticks[token] if token < len(ticks) else 0))
+        new = [(token, token)]
+        j = (after[-1] - origin) // segment_ticks
+        if j > segment:
+            segment = j
+            k = (origin + j * segment_ticks + segment_ticks // 2) // segment_ticks
+            new += list(zip(controls(k), uncond_controls(k)))
+        if length + len(new) > ctx:
+            origin, cols, segment = window_from(max(1, len(music) - keep))
+            logits, cache, length = prefill(cols)
+            continue
+        for tok_c, tok_u in new:
+            step = torch.tensor([[tok_c], [tok_u]][: len(heads)], dtype=torch.long, device=device)
+            logits, cache = model(step, cache=cache, use_cache=True)
+            logits = logits[:, -1].float()
+            length += 1
     return out
