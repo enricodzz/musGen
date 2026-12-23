@@ -14,7 +14,9 @@ One folder per test (e.g. on Google Drive) holds everything, so a test can be pa
 from __future__ import annotations
 
 import json
+import re
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -239,45 +241,122 @@ class RatingSession:
         self.position = self._next_unrated(self.position)
 
     def skip(self) -> None:
-        if len(self.plan):
-            self.position = (self.position + 1) % len(self.plan) if self.position < len(self.plan) else 0
+        """On to the next unrated sample (skipped ones come back later); when all are rated, the next one."""
+        if not len(self.plan):
+            return
+        nxt = self._next_unrated(self.position if self.position < len(self.plan) else -1)
+        if nxt == self.position or nxt == len(self.plan):
+            nxt = (self.position + 1) % len(self.plan) if self.position < len(self.plan) else 0
+        self.position = nxt
 
     def back(self) -> None:
         if len(self.plan):
             self.position = (self.position - 1) % len(self.plan) if self.position < len(self.plan) else len(self.plan) - 1
 
 
+def _model_from(features: pd.DataFrame | None) -> dict:
+    return dict(zip(features["id"], features["model_from"])) if features is not None and len(features) else {}
+
+
+def _describe(session: RatingSession, row: dict, model_from: dict, blind: bool) -> list[str]:
+    """Lines above the player: position, prompt note, (not blind) model and setting, earlier rating."""
+    done, total = session.progress()
+    lines = [f"Probe {session.position + 1} von {total} · bewertet: {done} · Datei {row['id']}"]
+    if row["prompt"]:
+        lines.append(f"Fortsetzung: die ersten {model_from.get(row['id'], 0):.0f} s sind echt (MAESTRO), "
+                     "danach spielt das Modell. Bewerte vor allem, wie es weitergeht.")
+    if not blind:
+        lines.append(f"Modell: {row['model']} · Einstellung: {row['setting']} · Komponist: {row['composer'] or '–'}")
+    rated = session.rated().get(row["id"])
+    if rated:
+        lines.append(f"Schon bewertet mit {rated[0]} ({RATINGS[rated[0]]}).")
+    return lines
+
+
+ANSWER = re.compile(r"^([1-5])(?![0-9])[\s.,:;!-]*(.*)$")
+
+
+def rate_by_typing(folder, plan: pd.DataFrame, features: pd.DataFrame | None = None, blind: bool = True,
+                   autoplay: bool = True, ask=None) -> RatingSession:
+    """Rating without widgets: type into the input box under the player and press Enter.
+
+    ``4`` or ``4 schöner Anfang`` rates (comment optional), Enter alone skips, ``z`` goes back to the
+    previous sample, ``q`` stops. Every rating is saved at once; running it again resumes.
+    """
+    from IPython.display import Audio, clear_output, display
+
+    ask = ask or input
+    session = RatingSession(folder, plan)
+    model_from = _model_from(features)
+    prompt = "1-5 und Enter (Kommentar dahinter möglich) · nur Enter = überspringen · z = zurück · q = Ende: "
+    note = ""
+    while True:
+        clear_output(wait=True)
+        row = session.current()
+        if row is None:
+            print(f"Fertig: alle {len(session.plan)} Proben bewertet. Weiter mit der Auswertung unten.")
+            return session
+        print("\n".join(_describe(session, row, model_from, blind)))
+        if note:
+            print(note)
+            note = ""
+        path = audio_path(folder, row["id"])
+        if path is None:
+            print(f"Audiodatei fehlt für {row['id']}: erst die Proben erzeugen.")
+        else:
+            display(Audio(filename=str(path), autoplay=autoplay))
+        try:
+            answer = str(ask(prompt)).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("Gestoppt. Alle Bewertungen bis hier sind gespeichert.")
+            return session
+        match = ANSWER.match(answer)
+        if answer.lower() == "q":
+            done, total = session.progress()
+            print(f"Pause: {done} von {total} bewertet und gespeichert. Zelle später einfach neu starten.")
+            return session
+        if answer.lower() == "z":
+            session.back()
+        elif not answer:
+            session.skip()
+        elif match:
+            session.rate(int(match.group(1)), match.group(2))
+        else:
+            note = f"„{answer}“ verstehe ich nicht: bitte eine Zahl von 1 bis 5 eingeben."
+
+
 def rating_ui(folder, plan: pd.DataFrame, features: pd.DataFrame | None = None, blind: bool = True,
               autoplay: bool = True) -> RatingSession:
-    """Player with rating buttons (ipywidgets, e.g. in Colab). Every click is saved at once."""
+    """Player with rating buttons (ipywidgets). Every click is saved at once; errors show below.
+
+    In some Colab environments widget clicks never reach Python; :func:`rate_by_typing` always works.
+    """
     import ipywidgets as w
     from IPython.display import Audio, display
 
+    try:  # Colab: the standard widget manager also handles ipywidgets 8
+        from google.colab import output
+
+        output.enable_custom_widget_manager()
+    except Exception:
+        pass
     session = RatingSession(folder, plan)
-    model_from = dict(zip(features["id"], features["model_from"])) if features is not None and len(features) else {}
-    header, player = w.HTML(), w.Output()
+    model_from = _model_from(features)
+    header, player, log = w.HTML(), w.Output(), w.Output()
     comment = w.Text(placeholder="Kommentar (optional, z. B. 'schöner Anfang, dann wirr')",
                      layout=w.Layout(width="90%"))
     buttons = [w.Button(description=f"{k} · {label}", layout=w.Layout(width="150px")) for k, label in RATINGS.items()]
     back, skip = w.Button(description="◀ Zurück"), w.Button(description="Überspringen ▶")
 
     def show():
-        done, total = session.progress()
         row = session.current()
         player.clear_output()
         if row is None:
-            header.value = f"<b>Fertig: alle {total} Proben bewertet.</b> Weiter mit der Auswertung unten."
+            header.value = f"<b>Fertig: alle {len(session.plan)} Proben bewertet.</b> Weiter mit der Auswertung unten."
             return
+        lines = _describe(session, row, model_from, blind)
+        header.value = f"<b>{lines[0]}</b>" + "".join(f"<br>{line}" for line in lines[1:])
         rated = session.rated().get(row["id"])
-        lines = [f"<b>Probe {session.position + 1} von {total}</b> · bewertet: {done} · Datei {row['id']}"]
-        if row["prompt"]:
-            lines.append(f"Fortsetzung: die ersten {model_from.get(row['id'], 0):.0f} s sind echt (MAESTRO), "
-                         "danach spielt das Modell. Bewerte vor allem, wie es weitergeht.")
-        if not blind:
-            lines.append(f"Modell: {row['model']} · Einstellung: {row['setting']} · Komponist: {row['composer'] or '–'}")
-        if rated:
-            lines.append(f"Schon bewertet mit {rated[0]} ({RATINGS[rated[0]]}).")
-        header.value = "<br>".join(lines)
         comment.value = rated[1] if rated else ""
         path = audio_path(folder, row["id"])
         with player:
@@ -286,15 +365,21 @@ def rating_ui(folder, plan: pd.DataFrame, features: pd.DataFrame | None = None, 
             else:
                 display(Audio(filename=str(path), autoplay=autoplay))
 
-    def on_rate(k):
-        session.rate(k, comment.value)
-        show()
+    def guarded(action):
+        def handler(_):
+            try:
+                action()
+                show()
+            except Exception:
+                with log:
+                    traceback.print_exc()
+        return handler
 
     for k, button in zip(RATINGS, buttons):
-        button.on_click(lambda _, k=k: on_rate(k))
-    back.on_click(lambda _: (session.back(), show()))
-    skip.on_click(lambda _: (session.skip(), show()))
-    display(w.VBox([header, player, w.HBox(buttons), comment, w.HBox([back, skip])]))
+        button.on_click(guarded(lambda k=k: session.rate(k, comment.value)))
+    back.on_click(guarded(session.back))
+    skip.on_click(guarded(session.skip))
+    display(w.VBox([header, player, w.HBox(buttons), comment, w.HBox([back, skip]), log]))
     show()
     return session
 

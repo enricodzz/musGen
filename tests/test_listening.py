@@ -238,3 +238,35 @@ def test_rating_ui_with_stand_in_widgets(tmp_path, monkeypatch):
     assert "Fertig" in header.value and session.progress() == (2, 2)
     assert hoer.load_ratings(tmp_path)["bewertung"].tolist() == [4, 1]
     assert ("audio", str(tmp_path / "proben" / "p002.mp3")) in shown
+
+
+def test_rate_by_typing(tmp_path, monkeypatch):
+    shown, cleared = [], []
+    display_mod = types.SimpleNamespace(display=shown.append, clear_output=lambda wait=False: cleared.append(wait),
+                                        Audio=lambda filename, autoplay: ("audio", filename))
+    monkeypatch.setitem(sys.modules, "IPython", types.SimpleNamespace(display=display_mod))
+    monkeypatch.setitem(sys.modules, "IPython.display", display_mod)
+    (tmp_path / "proben").mkdir()
+    for sid in ("p001", "p002", "p003"):
+        (tmp_path / "proben" / f"{sid}.mp3").write_bytes(b"x")
+    plan = pd.DataFrame({"id": ["p001", "p002", "p003"], "model": ["a", "b", "c"], "setting": ["A", "C", "A"],
+                         "composer": ["", "Chopin", ""], "prompt": ["", "chopin_1", ""]})
+    answers = iter(["4 schöner Anfang", "", "7", "2, zu wirr", "z", "", "5."])
+    session = hoer.rate_by_typing(tmp_path, plan, None, ask=lambda _: next(answers))
+    ratings = hoer.load_ratings(tmp_path).set_index("id")
+    # p001: 4; p002 skipped; "7" rejected; p003: 2 with comment, then the skipped p002 comes back;
+    # back to p001 (already rated), skip on to the unrated p002: 5; all rated, so it ends by itself
+    assert ratings["bewertung"].to_dict() == {"p001": 4, "p003": 2, "p002": 5}
+    assert ratings.loc["p001", "kommentar"] == "schöner Anfang" and ratings.loc["p003", "kommentar"] == "zu wirr"
+    assert session.current() is None and len(cleared) >= 8
+    assert ("audio", str(tmp_path / "proben" / "p002.mp3")) in shown
+    again = hoer.rate_by_typing(tmp_path, plan, None, ask=lambda _: pytest.fail("nothing left to rate"))
+    assert again.current() is None
+
+    def stop(_):
+        raise KeyboardInterrupt
+
+    (tmp_path / "bewertungen.csv").unlink()
+    assert hoer.rate_by_typing(tmp_path, plan, None, ask=stop).progress() == (0, 3)  # the stop button ends it
+    paused = hoer.rate_by_typing(tmp_path, plan, None, ask=lambda _: "q")
+    assert paused.progress() == (0, 3) and paused.current()["id"] == "p001"
