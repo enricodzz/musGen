@@ -110,6 +110,26 @@ def to_mp3(wav_path: str | Path, mp3_path: str | Path, quality: int = 4) -> Path
     return mp3_path
 
 
+def cut_audio(path: str | Path, start_s: float, out_path: str | Path, fade_s: float = 0.03) -> Path | None:
+    """Everything from ``start_s`` on, with a short fade-in against a click. A WAV source gives a
+    WAV, an MP3 source an MP3 (needs ffmpeg; without it None). Returns the file written."""
+    path, out_path = Path(path), Path(out_path)
+    if path.suffix.lower() == ".wav":
+        samples, rate = read_wav(path)
+        part = samples[int(round(start_s * rate)):].copy()
+        ramp = min(len(part), int(fade_s * rate))
+        part[:ramp] *= np.linspace(0.0, 1.0, ramp, dtype=np.float32)[:, None]
+        return write_wav(out_path.with_suffix(".wav"), part, rate)
+    exe = shutil.which("ffmpeg")
+    if exe is None:
+        return None
+    out_path = out_path.with_suffix(path.suffix)
+    subprocess.run([exe, "-y", "-loglevel", "error", "-ss", f"{start_s:.3f}", "-i", str(path), "-af",
+                    f"afade=t=in:st=0:d={fade_s}", "-codec:a", "libmp3lame", "-qscale:a", "4", str(out_path)],
+                   check=True, capture_output=True)
+    return out_path
+
+
 def render_audio(midi_path: str | Path, out_path: str | Path, soundfont: str | Path = DEFAULT_SOUNDFONT,
                  normalize: bool = True, mp3: bool = True, gain: float = 0.5) -> Path:
     """MIDI -> WAV (FluidSynth) -> equal loudness -> MP3 (if ffmpeg is there). Returns the file written.

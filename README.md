@@ -35,7 +35,7 @@ Alle 1.276 MIDI-Dateien wurden lokal gemessen.
 | `02_training.ipynb` | Training starten oder fortsetzen, Lernkurven, erste Hörproben | T4-GPU |
 | `03_generieren.ipynb` | Stücke mit Vorgaben erzeugen, Komponisten-Vergleich, Test der Treffgenauigkeit | GPU oder CPU |
 | `04_bewerten.ipynb` | Modelle mit Kennzahlen und festen Hörproben vergleichen | T4-GPU empfohlen |
-| `05_hoertest.ipynb` | Blinder Hörtest: 24 Proben pro Modell bewerten, Auswertung nach Modell und Einstellung | T4-GPU empfohlen |
+| `05_hoertest.ipynb` | Blinder Hörtest: 24 Proben pro Modell bewerten, Auswertung, Favoriten nachhören, Runde 2 mit echten Stücken | T4-GPU empfohlen |
 
 **Configs** in `configs/train/`:
 
@@ -139,6 +139,20 @@ Modell und Einstellung, die Favoriten und welche Merkmale der Musik mit den Bewe
 - **Klang:** Klavier aus MuseScore General (MIT-Lizenz, SHA-256-geprüft) statt des dünnen General-MIDI-Klaviers, wenn FluidSynth es abspielen kann.
 - **Fair:** alle Proben gleich laut, die Stille vor dem ersten Ton abgeschnitten, lange Pausen begrenzt (`MAX_PAUSE`).
 - **Ohne Hören:** Notenstatistik pro Modell für top-p 0,95 und 1,0 sowie Temperatur 0,85, ohne Pausen-Grenze.
+- **Danach:** Favoriten nicht mehr blind nachhören, bei Fortsetzungen auch nur den Teil des Modells. Dazu die Merkmale gut und
+  schlecht bewerteter Proben neben echter Musik, ein Geschmacks-Score (Ridge-Regression auf den 12 Merkmalen, ehrlich per
+  Leave-one-out geprüft) und eine Schätzung aus den vorhandenen Bewertungen, ob „beste von 4 nach Score“ geholfen hätte.
+- **Runde 2 (optional):** echte Anfänge als Obergrenze und 12 Proben aus Runde 1 unerkannt noch einmal (wie verlässlich sind
+  die Bewertungen?). Gegen die Standard-Einstellung treten an: top-p 1,0, CFG 1,0 und „beste von 8 nach Geschmacks-Score“.
+
+**Ergebnis Runde 1** (120 Proben, ein Hörer):
+
+- **Temperatur 0,85 gefällt deutlich schlechter:** Mittel 2,8 gegen 3,4. Das ist das klarste Ergebnis. Fortsetzung und
+  Standard liegen gleichauf.
+- **Die Modelle liegen dicht beieinander** (3,0–3,5). `baseline_v1` liegt vorn, bei 24 Proben pro Modell ist das aber nicht
+  belegt. Den besseren Loss der mix-Modelle hört man nicht.
+- **Gefallen hat:** mehr verschiedene Tonklassen, größerer Tonumfang, längere Noten, weniger Noten pro Sekunde. Gerade bei der
+  Notendauer liegen die Modelle am weitesten von echter Musik entfernt.
 
 ## Zusatzdaten: PianoCoRe (Phase 5)
 

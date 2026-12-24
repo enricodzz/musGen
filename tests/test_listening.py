@@ -160,6 +160,205 @@ def test_generate_all_ratings_and_results(gen, synthetic_cache, tmp_path, monkey
     assert set(res["einstellungen"].index) == {"A", "C"}
     assert res["modell_x_einstellung"].shape == (2, 2) and len(res["favoriten"]) == len(plan)
     assert "zusammenhang" in res
+    modelle = res["modelle"]
+    assert ((modelle["von"] <= modelle["Mittel"]) & (modelle["Mittel"] <= modelle["bis"])).all()
+    assert set(res["komponisten"].index) == {"ohne Vorgabe", "Chopin"}  # model a plays A without a composer
+
+
+def synthetic_ratings(n=120, seed=0):
+    """Rated samples of 5 models x 3 settings (8 each) whose rating goes with two features."""
+    from musgen.evaluation.metrics import FEATURES
+
+    rng = np.random.default_rng(seed)
+    df = pd.DataFrame({key: rng.normal(size=n) for key in FEATURES})
+    df.insert(0, "id", [f"p{i + 1:03d}" for i in range(n)])
+    df["model"] = [f"m{i % 5}" for i in range(n)]
+    df["setting"] = [f"s{(i // 5) % 3}" for i in range(n)]
+    signal = df["pitch_class_entropy"] - 0.5 * df["density"]
+    df["bewertung"] = np.clip(np.round(3 + 1.2 * signal + rng.normal(scale=0.5, size=n)), 1, 5)
+    return df
+
+
+def test_taste_score_and_best_of(tmp_path):
+    df = synthetic_ratings()
+    taste, loo = hoer.TasteScore.fit(df)
+    assert taste.loo_corr > 0.6 and len(loo) == len(df)
+    weights = taste.weights_table()["Gewicht"]
+    assert weights.index[0] == "Tonklassen-Entropie (Bit)" and weights.iloc[0] > 0
+    assert weights["Noten pro Sekunde"] < 0
+    scores = taste.score(df)
+    assert hoer.rank_corr(scores, df["bewertung"]) > 0.6
+    assert np.isfinite(taste.score(pd.DataFrame({"density": [np.nan]}))).all()  # missing features count as typical
+    taste.save(tmp_path / "geschmack.json")
+    assert np.allclose(hoer.TasteScore.load(tmp_path / "geschmack.json").score(df), scores)
+    first, new = hoer.load_or_fit_taste(tmp_path / "runde2", df)
+    again, again_new = hoer.load_or_fit_taste(tmp_path / "runde2", df.iloc[:10])
+    assert new and not again_new and again == first  # fitted once, then kept
+    noise = df.assign(bewertung=np.random.default_rng(1).integers(1, 6, len(df)).astype(float))
+    noisy, noisy_held = hoer.TasteScore.fit(noise)
+    assert abs(noisy.loo_corr) < 0.3  # no signal: near 0, not near -1 (the held-out intercept is left out)
+    picked = hoer.best_of_estimate(noise, {"Score": noisy_held})["Mittel"]
+    assert abs(picked.iloc[1] - picked.iloc[0]) < 0.3  # and picking by it is no worse than chance
+
+    est = hoer.best_of_estimate(df, {"perfekt": df["bewertung"], "Score": loo}, k=4)
+    base = est.loc["zufällig (wie bisher)", "Mittel"]
+    assert base == pytest.approx(df["bewertung"].mean())  # 8 samples per model and setting, each equally often
+    assert est.loc["beste von 4 nach perfekt", "Mittel"] > est.loc["beste von 4 nach Score", "Mittel"] > base + 0.3
+    assert est.loc["beste von 4 nach perfekt", "Anteil 1-2"] <= est.loc["zufällig (wie bisher)", "Anteil 1-2"]
+
+
+def test_feature_profile_realism_and_retest():
+    from musgen.evaluation.metrics import FEATURES
+
+    df = synthetic_ratings()
+    reference = pd.DataFrame({key: np.random.default_rng(2).normal(size=200) for key in FEATURES})
+    profile = hoer.feature_profile(df, reference)
+    entropy = profile.loc["Tonklassen-Entropie (Bit)"]
+    assert profile.index[0] == "Tonklassen-Entropie (Bit)" and entropy["bereinigt"] > 0.3
+    assert entropy["gut (4-5)"] > entropy["mittel (3)"] > entropy["schlecht (1-2)"] and abs(entropy["echt"]) < 0.3
+    rng = np.random.default_rng(3)  # a feature that only goes with the setting, like the setting with the rating
+    level = df["setting"].map({"s0": 0.0, "s1": 1.0, "s2": 2.0})
+    confounded = df.assign(velocity_mean=level + 0.1 * rng.normal(size=len(df)),
+                           bewertung=np.clip(np.round(2 + level + 0.7 * rng.normal(size=len(df))), 1, 5))
+    velocity = hoer.feature_profile(confounded).loc["Velocity (Mittel)"]
+    assert velocity["Zusammenhang"] > 0.5 and abs(velocity["bereinigt"]) < 0.25
+
+    typical = pd.DataFrame({key: [reference[key].median()] for key in FEATURES})
+    extreme = pd.DataFrame({key: [reference[key].max() + 1] for key in FEATURES})
+    assert hoer.realism(typical, reference)[0] > 0.95 and hoer.realism(extreme, reference)[0] == pytest.approx(0.0)
+    assert np.isnan(hoer.realism(pd.DataFrame({key: [np.nan] for key in FEATURES}), reference)[0])
+
+    plan2 = pd.DataFrame({"id": [f"q00{i}" for i in range(1, 7)], "model": ["a"] * 6,
+                          "setting": [hoer.REPEAT] * 5 + ["A"], "quelle": ["p001", "p002", "p003", "p004", "p005", ""]})
+    first = pd.DataFrame({"id": ["p001", "p002", "p003", "p004", "p005"], "bewertung": [5, 4, 3, 2, 1]})
+    second = pd.DataFrame({"id": list(plan2["id"]), "bewertung": [5, 3, 3, 1, 2, 4]})
+    table, agree = hoer.retest(plan2, second, first)
+    assert list(table["runde1"]) == [5, 4, 3, 2, 1] and list(table["runde2"]) == [5, 3, 3, 1, 2]
+    assert agree["Proben"] == 5 and agree["gleich bewertet"] == pytest.approx(0.4)
+    assert agree["höchstens 1 daneben"] == 1.0 and agree["Runde 2 minus Runde 1"] == pytest.approx(-0.2)
+    assert agree["Rangkorrelation"] > 0.7
+
+
+def test_follow_up_plan():
+    plan1 = hoer.make_plan({"base": False, "m1": True}, {"A": {"prompt": False}, "B": {"prompt": False}},
+                           ["Bach", "Chopin"], 6, seed=1)
+    ratings1 = pd.DataFrame({"id": plan1["id"], "bewertung": [1 + i % 5 for i in range(len(plan1))]})
+    repeats = hoer.pick_repeats(plan1, ratings1, 6, seed=0)
+    got = ratings1.set_index("id")["bewertung"][repeats["id"]]
+    assert len(repeats) == 6 and repeats["id"].is_unique
+    assert ((got >= 4).sum(), (got == 3).sum(), (got <= 2).sum()) == (2, 2, 2)
+    prompted = plan1.assign(prompt=["x" if i % 2 else "" for i in range(len(plan1))])
+    assert (hoer.pick_repeats(prompted, ratings1, 6)["prompt"] == "").all()  # continuations would give themselves away
+    assert len(hoer.pick_repeats(plan1, ratings1, 100)) == len(plan1)  # not more than there are
+
+    settings = {"A": {"prompt": False}, "E": {"prompt": False, "nur_bedingt": True}}
+    anchors = {"echt_bach_1": {"composer": "Bach", "title": "x", "tokens": [1]}}
+    plan2 = hoer.make_plan({"base": False, "m1": True}, settings, ["Bach", "Chopin"], 2, seed=2, first_seed=100_000,
+                           extra=hoer.extra_rows(anchors, repeats), prefix="q")
+    assert len(plan2) == 2 + 2 + 2 + 1 + 6  # base A, m1 A, m1 E (no E without composers), real opening, repeats
+    assert list(plan2["id"]) == [f"q{i:03d}" for i in range(1, 14)]
+    generated = plan2[~plan2["setting"].isin([hoer.REAL, hoer.REPEAT])]
+    assert (generated["seed"] >= 100_000).all() and set(generated["seed"]).isdisjoint(set(plan1["seed"]))
+    assert not ((generated["model"] == "base") & (generated["setting"] == "E")).any()
+    real = plan2[plan2["model"] == hoer.REAL]
+    assert list(real["quelle"]) == ["echt_bach_1"] and list(real["composer"]) == ["Bach"]
+    heard_again = plan2[plan2["setting"] == hoer.REPEAT].set_index("quelle").loc[repeats["id"]]
+    assert list(heard_again["model"]) == list(repeats["model"]) and list(heard_again["seed"]) == list(repeats["seed"])
+
+
+def test_follow_up_round_generates_copies_and_picks(gen, synthetic_cache, tmp_path, monkeypatch):
+    rendered = []
+
+    def fake_render(midi, out, soundfont, **_):
+        rendered.append(out)
+        out.write_bytes(b"mp3")
+        return out
+
+    monkeypatch.setattr("musgen.audio.render_audio", fake_render)
+    quiet = dict(seconds=1.0, max_silence=1.0, soundfont=None, log=lambda *_: None)
+    settings = {"A": {"temperature": 1.0, "top_p": 0.95, "cfg": 1.5, "prompt": False}}
+    first, second = tmp_path / "runde1", tmp_path / "runde2"
+    plan1 = hoer.make_plan({"a": False}, settings, ["Chopin"], 3)
+    hoer.generate_all({"a": gen}, plan1, settings, {}, first, **quiet)
+    ratings1 = pd.DataFrame({"id": plan1["id"], "bewertung": [5, 3, 1], "kommentar": ""})
+
+    class Densest:
+        """Stand-in taste score: more notes per second is better."""
+
+        def __init__(self):
+            self.calls = []
+
+        def score(self, table):
+            self.calls.append(len(table))
+            return table["density"].to_numpy()
+
+    taste = Densest()
+    anchors = hoer.pick_anchors(synthetic_cache, gen.info, {"Bach": "Johann Sebastian Bach"}, 1, seconds=3.0,
+                                exclude={"Piece 0"})
+    assert list(anchors) == ["echt_bach_1"] and anchors["echt_bach_1"]["title"] == "Piece 1"
+    with pytest.raises(ValueError):  # the only Chopin piece of the test split is excluded
+        hoer.pick_anchors(synthetic_cache, gen.info, {"Chopin": "Frédéric Chopin"}, 1, 3.0, exclude={"Piece 0"})
+    settings2 = {"F": {"temperature": 1.0, "top_p": 0.95, "cfg": 1.5, "prompt": False, "auswahl": 3}}
+    plan2 = hoer.make_plan({"a": False}, settings2, ["Chopin"], 1, first_seed=100_000, prefix="q",
+                           extra=hoer.extra_rows(anchors, hoer.pick_repeats(plan1, ratings1, 3)))
+    with pytest.raises(ValueError):  # picking needs a score
+        hoer.generate_all({"a": gen}, plan2, settings2, {}, tmp_path / "ohne", anchors=anchors, earlier=first, **quiet)
+    features2 = hoer.generate_all({"a": gen}, plan2, settings2, {}, second, anchors=anchors, earlier=first,
+                                  taste=taste, **quiet)
+    assert sorted(features2["id"]) == sorted(plan2["id"]) and taste.calls == [3]
+    assert len(rendered) == 3 + 2  # round 1, then the picked sample and the real opening; repeats are copied
+
+    picked = plan2[plan2["setting"] == "F"].iloc[0]
+    density = [hoer.sample_features(gen.piece(None, seconds=1.0, top_p=0.95, seed=int(picked["seed"]) + 100_000 * j,
+                                              max_silence=1.0)[0], 0, gen.info)["density"] for j in range(3)]
+    by_id = features2.set_index("id")
+    assert by_id.loc[picked["id"], "density"] == pytest.approx(np.nanmax(density))
+
+    before = pd.read_csv(first / hoer.FEATURES_FILE, dtype={"id": str}).set_index("id")
+    for new, old in plan2.loc[plan2["setting"] == hoer.REPEAT, ["id", "quelle"]].itertuples(index=False):
+        assert (second / "proben" / f"{new}.mid").read_bytes() == (first / "proben" / f"{old}.mid").read_bytes()
+        assert by_id.loc[new, "density"] == pytest.approx(before.loc[old, "density"], nan_ok=True)
+    real = plan2.loc[plan2["model"] == hoer.REAL, "id"].iloc[0]
+    assert (second / "proben" / f"{real}.mid").exists() and 2.0 < by_id.loc[real, "seconds"] <= 3.0
+    hoer.generate_all({"a": gen}, plan2, settings2, {}, second, anchors=anchors, earlier=first, taste=taste, **quiet)
+    assert len(rendered) == 5 and taste.calls == [3]  # nothing twice
+
+
+def test_favourites_show_and_export(tmp_path, monkeypatch):
+    shown = []
+    display_mod = types.SimpleNamespace(display=shown.append, HTML=lambda text: ("html", text),
+                                        Audio=lambda filename, autoplay=False: ("audio", filename))
+    monkeypatch.setitem(sys.modules, "IPython", types.SimpleNamespace(display=display_mod))
+    monkeypatch.setitem(sys.modules, "IPython.display", display_mod)
+    (tmp_path / "proben").mkdir()
+    tone = 0.1 * np.sin(2 * np.pi * 220 * np.arange(2 * 44100) / 44100)
+    for sid in ("p001", "p002", "p003"):
+        write_wav(tmp_path / "proben" / f"{sid}.wav", tone, 44100)
+        (tmp_path / "proben" / f"{sid}.mid").write_bytes(b"MThd")
+    plan = pd.DataFrame({"id": ["p001", "p002", "p003"], "model": ["a", "b", "b"], "setting": ["A", "C", "A"],
+                         "composer": ["", "Chopin", "Bach"], "condition": ["", "Chopin", "Bach"],
+                         "prompt": ["", "chopin_1", ""], "seed": [0, 1, 2]})
+    ratings = pd.DataFrame({"id": ["p001", "p002", "p003"], "bewertung": [4, 5, 2], "kommentar": ["", "wow <3", ""]})
+    features = pd.DataFrame({"id": ["p001", "p002", "p003"], "model_from": [0.0, 1.5, 0.0], "density": [5.0, 6.0, 7.0]})
+    prompts = {"chopin_1": {"composer": "Chopin", "title": "Etüde", "tokens": [1]}}
+    fav = hoer.favourites(plan, ratings, features, prompts)
+    assert list(fav["id"]) == ["p002", "p001"] and fav.loc[0, "titel"] == "Etüde"
+    hoer.show_samples(tmp_path, fav)
+    texts = [x[1] for x in shown if x[0] == "html"]
+    assert "Seite 1 von 1" in texts[0] and "Prompt: Etüde (Modell ab 1.5 s)" in texts[1]
+    assert "wow &lt;3" in texts[1] and "6.0 Noten/s" in texts[1]
+    cut = tmp_path / "proben" / "p002_modell.wav"
+    samples, _ = read_wav(cut)
+    assert ("audio", str(cut)) in shown and len(samples) == 2 * 44100 - int(1.5 * 44100)
+    assert abs(samples[0]).max() < 1e-3  # faded in, no click
+    assert sum(x[0] == "audio" for x in shown) == 3  # p002 whole and the model's part, p001 whole
+    shown.clear()
+    hoer.show_samples(tmp_path, fav, page=5, per_page=1)  # past the end: the last page
+    assert "Seite 2 von 2" in shown[0][1]
+    dest = hoer.export_samples(tmp_path, fav, tmp_path / "favoriten")
+    assert sorted(p.name for p in dest.iterdir()) == ["4_p001_a_A.mid", "4_p001_a_A.wav", "5_p002_b_C_Chopin.mid",
+                                                     "5_p002_b_C_Chopin.wav", "liste.csv"]
+    assert list(pd.read_csv(dest / "liste.csv")["datei"]) == ["5_p002_b_C_Chopin", "4_p001_a_A"]
 
 
 def test_sampling_statistics(gen, synthetic_cache):
